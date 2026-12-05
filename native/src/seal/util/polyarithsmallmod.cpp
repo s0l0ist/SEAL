@@ -14,6 +14,10 @@
 #elif defined(SEAL_USE_INTRIN) && (defined(__x86_64__) || defined(_M_X64))
 #define SEAL_POLY_ARITH_USE_SIMD
 #include <immintrin.h>
+#elif defined(SEAL_USE_WASM_KERNELS)
+#define SEAL_POLY_ARITH_USE_SIMD
+#include <array>
+#include <wasm_simd128.h>
 #endif
 
 using namespace std;
@@ -64,6 +68,48 @@ namespace seal
                 static vec negate_mod(vec a, vec m)
                 {
                     return vandq_u64(vsubq_u64(m, a), vtstq_u64(a, a));
+                }
+            };
+#elif defined(SEAL_USE_WASM_KERNELS)
+            struct SIMD
+            {
+                using vec = v128_t;
+                static constexpr size_t lanes = 2;
+
+                static vec load(const uint64_t *p)
+                {
+                    return wasm_v128_load(p);
+                }
+
+                static void store(uint64_t *p, vec x)
+                {
+                    wasm_v128_store(p, x);
+                }
+
+                static vec set1(uint64_t x)
+                {
+                    return wasm_i64x2_splat(x);
+                }
+
+                // For reduced inputs, a + b - m and a - b are in [-m, m).
+                static vec normalize(vec diff, vec m)
+                {
+                    return wasm_i64x2_add(diff, wasm_v128_and(wasm_i64x2_shr(diff, 63), m));
+                }
+
+                static vec add_mod(vec a, vec b, vec m)
+                {
+                    return normalize(wasm_i64x2_sub(wasm_i64x2_add(a, b), m), m);
+                }
+
+                static vec sub_mod(vec a, vec b, vec m)
+                {
+                    return normalize(wasm_i64x2_sub(a, b), m);
+                }
+
+                static vec negate_mod(vec a, vec m)
+                {
+                    return wasm_v128_andnot(wasm_i64x2_sub(m, a), wasm_i64x2_eq(a, wasm_i64x2_splat(0)));
                 }
             };
 #elif defined(__AVX512F__)
@@ -602,7 +648,7 @@ namespace seal
 #endif
         }
 
-#ifndef SEAL_USE_INTEL_HEXL
+#if !defined(SEAL_USE_INTEL_HEXL) || defined(SEAL_USE_WASM_KERNELS)
         namespace
         {
             // Returns floor(b * 2^64 / p) or one less, for b < p, given floor(2^128 / p) = ratio_hi * 2^64 + ratio_lo.
@@ -763,6 +809,197 @@ namespace seal
             }
 #endif
         }
+
+#ifdef SEAL_USE_WASM_KERNELS
+        namespace
+        {
+            SEAL_FORCE_INLINE uint64_t dyadic_product_lazy(uint64_t x, uint64_t y, uint64_t quotient, uint64_t p)
+            {
+                unsigned long long high;
+                multiply_uint64_hw64(x, quotient, &high);
+                return x * y - static_cast<uint64_t>(high) * p;
+            }
+
+            // Cache all input components before writing a coefficient, including for in-place products.
+            SEAL_FORCE_INLINE void tensor_product_coeffmod_kernel(
+                const uint64_t *const *operand1, size_t operand1_size, const uint64_t *const *operand2,
+                size_t operand2_size, size_t coeff_count, const Modulus &modulus, uint64_t *const *result,
+                uint64_t *workspace)
+            {
+                const size_t result_size = operand1_size + operand2_size - 1;
+                const uint64_t p = modulus.value(), two_p = p << 1, four_p = p << 2;
+                const uint64_t ratio_lo = modulus.const_ratio()[0], ratio_hi = modulus.const_ratio()[1];
+                uint64_t *operand1_coeffs = workspace;
+                uint64_t *operand2_coeffs = operand1_coeffs + operand1_size;
+                uint64_t *quotients = operand2_coeffs + operand2_size;
+                for (size_t i = 0; i < coeff_count; i++)
+                {
+                    for (size_t j = 0; j < operand1_size; j++)
+                    {
+                        operand1_coeffs[j] = operand1[j][i];
+                    }
+                    for (size_t j = 0; j < operand2_size; j++)
+                    {
+                        operand2_coeffs[j] = barrett_reduce_64(operand2[j][i], modulus);
+                        quotients[j] = shoup_quotient_from_ratio(operand2_coeffs[j], ratio_lo, ratio_hi);
+                    }
+                    for (size_t k = 0; k < result_size; k++)
+                    {
+                        size_t first = k < operand2_size ? 0 : k - operand2_size + 1;
+                        const size_t last = min(k, operand1_size - 1);
+                        uint64_t sum = 0;
+                        for (; first < last; first += 2)
+                        {
+                            const size_t j = k - first;
+                            // Each product is below 3p. The reduced accumulator plus two products is
+                            // below 7p, which fits in a word for SEAL's at-most-61-bit moduli.
+                            sum += dyadic_product_lazy(operand1_coeffs[first], operand2_coeffs[j], quotients[j], p) +
+                                   dyadic_product_lazy(
+                                       operand1_coeffs[first + 1], operand2_coeffs[j - 1], quotients[j - 1], p);
+                            sum = sub_if_ge_uint64(sub_if_ge_uint64(sub_if_ge_uint64(sum, four_p), two_p), p);
+                        }
+                        if (first == last)
+                        {
+                            const size_t j = k - first;
+                            sum += dyadic_product_lazy(operand1_coeffs[first], operand2_coeffs[j], quotients[j], p);
+                            sum = sub_if_ge_uint64(sub_if_ge_uint64(sum, two_p), p);
+                        }
+                        result[k][i] = sum;
+                    }
+                }
+            }
+        } // namespace
+
+        void tensor_product_size2_coeffmod(
+            ConstCoeffIter a0, ConstCoeffIter a1, ConstCoeffIter b0, ConstCoeffIter b1, size_t coeff_count,
+            const Modulus &modulus, CoeffIter r0, CoeffIter r1, CoeffIter r2)
+        {
+#ifdef SEAL_DEBUG
+            if (!a0 || !a1 || !b0 || !b1 || !r0 || !r1 || !r2)
+            {
+                throw invalid_argument("null coefficient iterator");
+            }
+            if (!coeff_count)
+            {
+                throw invalid_argument("coeff_count");
+            }
+            if (modulus.is_zero())
+            {
+                throw invalid_argument("modulus");
+            }
+#endif
+            const array<const uint64_t *, 2> a{ a0.ptr(), a1.ptr() }, b{ b0.ptr(), b1.ptr() };
+            const array<uint64_t *, 3> r{ r0.ptr(), r1.ptr(), r2.ptr() };
+            array<uint64_t, 6> workspace;
+            tensor_product_coeffmod_kernel(
+                a.data(), 2, b.data(), 2, coeff_count, modulus, r.data(), workspace.data());
+        }
+
+        void square_size2_coeffmod(PolyIter encrypted, size_t modulus_count, ConstModulusIter moduli)
+        {
+            const size_t count = encrypted.poly_modulus_degree();
+#ifdef SEAL_DEBUG
+            if (!encrypted || !moduli)
+            {
+                throw invalid_argument("null square iterator");
+            }
+            if (!count || !modulus_count)
+            {
+                throw invalid_argument("empty square");
+            }
+            if (encrypted.coeff_modulus_size() != modulus_count)
+            {
+                throw invalid_argument("incompatible square iterator");
+            }
+            for (size_t j = 0; j < modulus_count; ++j)
+            {
+                if (moduli[j].is_zero())
+                {
+                    throw invalid_argument("modulus");
+                }
+            }
+#endif
+            for (size_t j = 0; j < modulus_count; ++j)
+            {
+                const uint64_t p = moduli[j].value();
+                const auto ratio = moduli[j].const_ratio();
+                auto c0 = encrypted[0][j], c1 = encrypted[1][j], c2 = encrypted[2][j];
+                const uint64_t r64 = two_pow_64_mod(moduli[j]);
+                auto product = [&](uint64_t x, uint64_t y) {
+                    unsigned long long z[2];
+                    multiply_uint64(x, y, z);
+                    return barrett_reduce_128_precomputed(z[0], z[1], p, r64, ratio[0], ratio[1]);
+                };
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const uint64_t x = c0[i], y = c1[i];
+                    c0[i] = product(x, x);
+                    c2[i] = product(y, y);
+                    c1[i] = sub_if_ge_uint64(2 * product(x, y), p);
+                }
+            }
+        }
+
+        void tensor_product_coeffmod(
+            ConstPolyIter operand1, size_t operand1_size, ConstPolyIter operand2, size_t operand2_size,
+            size_t coeff_modulus_size, ConstModulusIter modulus, PolyIter result, MemoryPool &pool)
+        {
+            const size_t coeff_count = result.poly_modulus_degree();
+#ifdef SEAL_DEBUG
+            if (!operand1 || !operand2 || !result || !modulus)
+            {
+                throw invalid_argument("null tensor-product iterator");
+            }
+            if (!operand1_size || !operand2_size || !coeff_count || !coeff_modulus_size)
+            {
+                throw invalid_argument("empty tensor product");
+            }
+            if (operand1.poly_modulus_degree() != coeff_count || operand2.poly_modulus_degree() != coeff_count ||
+                operand1.coeff_modulus_size() != coeff_modulus_size ||
+                operand2.coeff_modulus_size() != coeff_modulus_size ||
+                result.coeff_modulus_size() != coeff_modulus_size)
+            {
+                throw invalid_argument("incompatible tensor-product iterators");
+            }
+            for (size_t j = 0; j < coeff_modulus_size; j++)
+            {
+                if (modulus[j].is_zero())
+                {
+                    throw invalid_argument("modulus");
+                }
+            }
+#endif
+            const size_t result_size = sub_safe(add_safe(operand1_size, operand2_size), size_t(1));
+            // Reuse each prepared right-hand coefficient across as many products as possible.
+            if (operand1_size < operand2_size)
+            {
+                swap(operand1, operand2);
+                swap(operand1_size, operand2_size);
+            }
+            auto operand1_ptrs = allocate<const uint64_t *>(operand1_size, pool);
+            auto operand2_ptrs = allocate<const uint64_t *>(operand2_size, pool);
+            auto result_ptrs = allocate<uint64_t *>(result_size, pool);
+            auto workspace = allocate_uint(add_safe(operand1_size, mul_safe(size_t(2), operand2_size)), pool);
+            for (size_t j = 0; j < coeff_modulus_size; j++)
+            {
+                for (size_t k = 0; k < operand1_size; k++)
+                {
+                    operand1_ptrs[k] = operand1[k][j].ptr();
+                }
+                for (size_t k = 0; k < operand2_size; k++)
+                {
+                    operand2_ptrs[k] = operand2[k][j].ptr();
+                }
+                for (size_t k = 0; k < result_size; k++)
+                {
+                    result_ptrs[k] = result[k][j].ptr();
+                }
+                tensor_product_coeffmod_kernel(
+                    operand1_ptrs.get(), operand1_size, operand2_ptrs.get(), operand2_size, coeff_count, modulus[j],
+                    result_ptrs.get(), workspace.get());
+            }
+        }
+#endif
 
         uint64_t poly_infty_norm_coeffmod(ConstCoeffIter operand, size_t coeff_count, const Modulus &modulus)
         {

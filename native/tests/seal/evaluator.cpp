@@ -14,10 +14,12 @@
 #include "seal/util/ntt.h"
 #include "seal/util/rlwe.h"
 #include "seal/util/rns.h"
+#include "seal/util/scalingvariant.h"
 #include "seal/util/uintarith.h"
 #include "seal/util/uintarithsmallmod.h"
 #include "seal/util/uintcore.h"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -996,6 +998,72 @@ namespace sealtest
         ASSERT_EQ(plain.to_string(), "3Fx^2 + 3Ex^1 + 3F");
         ASSERT_TRUE(encrypted2.parms_id() == encrypted1.parms_id());
         ASSERT_TRUE(encrypted1.parms_id() == context.first_parms_id());
+    }
+
+    TEST(EvaluatorTest, BFVPlaintextScalingExactRounding)
+    {
+        constexpr size_t n = 64;
+        auto pool = MemoryManager::GetPool();
+        const vector<uint64_t> plain_moduli{ 2, 3, (uint64_t(1) << 20) - 1, (uint64_t(1) << 31) - 1,
+                                             (uint64_t(1) << 32) - 1, uint64_t(1) << 32, (uint64_t(1) << 32) + 1,
+                                             (uint64_t(1) << 33) - 1, (uint64_t(1) << 40) - 1,
+                                             (uint64_t(1) << 60) - 1 };
+        for (auto t : plain_moduli)
+        {
+            EncryptionParameters parms(scheme_type::bfv);
+            parms.set_poly_modulus_degree(n);
+            parms.set_coeff_modulus(CoeffModulus::Create(n, { 40, 40, 40 }));
+            parms.set_plain_modulus(t);
+            SEALContext context(parms, true, sec_level_type::none);
+            ASSERT_TRUE(context.parameters_set());
+
+            Plaintext plain(n);
+            // Internal scaling also preserves the full-word calculation for noncanonical coefficients.
+            const vector<uint64_t> edges{ 0, 1, t / 2 - 1, t / 2, min(t / 2 + 1, t - 1), t - 2, t - 1,
+                                           (uint64_t(1) << 32) - 1, uint64_t(1) << 32,
+                                           uint64_t(1) << 63, ~uint64_t(0) };
+            mt19937_64 rng(t);
+            for (size_t i = 0; i < n; i++)
+            {
+                plain[i] = i < edges.size() ? edges[i] : rng() % t;
+            }
+
+            for (auto data = context.first_context_data(); data; data = data->next_context_data())
+            {
+                const auto &moduli = data->parms().coeff_modulus();
+                const size_t words = moduli.size() + 1;
+                vector<uint64_t> initial(n * moduli.size());
+                for (size_t j = 0; j < moduli.size(); j++)
+                {
+                    for (size_t i = 0; i < n; i++)
+                    {
+                        initial[j * n + i] = moduli[j].value() - 1 - i % 3;
+                    }
+                }
+                auto added = initial;
+                auto subtracted = initial;
+                util::multiply_add_plain_with_scaling_variant(plain, *data, util::RNSIter(added.data(), n));
+                util::multiply_sub_plain_with_scaling_variant(plain, *data, util::RNSIter(subtracted.data(), n));
+
+                vector<uint64_t> numerator(words), denominator(words, 0), quotient(words), remainder(words);
+                denominator[0] = t;
+                for (size_t i = 0; i < n; i++)
+                {
+                    // Reference the complete floor((Q * m + ceil(t / 2)) / t), including products above 128 bits.
+                    util::multiply_uint(data->total_coeff_modulus(), moduli.size(), plain[i], words, numerator.data());
+                    util::add_uint(numerator.data(), words, (t + 1) / 2, numerator.data());
+                    util::divide_uint(numerator.data(), denominator.data(), words, quotient.data(), remainder.data(), pool);
+                    for (size_t j = 0; j < moduli.size(); j++)
+                    {
+                        SCOPED_TRACE(::testing::Message() << "t=" << t << ", primes=" << moduli.size()
+                                                         << ", coefficient=" << i << ", modulus=" << j);
+                        auto scaled = util::modulo_uint(quotient.data(), words, moduli[j]);
+                        EXPECT_EQ(util::add_uint_mod(initial[j * n + i], scaled, moduli[j]), added[j * n + i]);
+                        EXPECT_EQ(util::sub_uint_mod(initial[j * n + i], scaled, moduli[j]), subtracted[j * n + i]);
+                    }
+                }
+            }
+        }
     }
 
     TEST(EvaluatorTest, BFVEncryptAddPlainDecrypt)
@@ -8096,6 +8164,95 @@ namespace sealtest
                 }
             }
             ASSERT_GT(failures, size_t(0));
+        }
+    }
+
+    TEST(EvaluatorTest, NTTEncryptMultiplyComponentSizesDecrypt)
+    {
+        constexpr size_t n = 64;
+        for (auto scheme : { scheme_type::bgv, scheme_type::ckks })
+        {
+            EncryptionParameters parms(scheme);
+            parms.set_poly_modulus_degree(n);
+            parms.set_coeff_modulus(CoeffModulus::Create(n, { 60, 60, 60, 60, 60, 60 }));
+            if (scheme == scheme_type::bgv)
+            {
+                parms.set_plain_modulus(17);
+            }
+            SEALContext context(parms, true, sec_level_type::none);
+            ASSERT_TRUE(context.parameters_set());
+            KeyGenerator keygen(context);
+            Encryptor encryptor(context, keygen.secret_key());
+            Decryptor decryptor(context, keygen.secret_key());
+            Evaluator evaluator(context);
+            unique_ptr<CKKSEncoder> encoder;
+            Plaintext plain;
+            if (scheme == scheme_type::ckks)
+            {
+                encoder = make_unique<CKKSEncoder>(context);
+                encoder->encode(0.5, 65536.0, plain);
+            }
+            else
+            {
+                plain = "2";
+            }
+            vector<Ciphertext> powers(9);
+            encryptor.encrypt_symmetric(plain, powers[1]);
+            for (size_t degree = 2; degree <= 8; degree++)
+            {
+                evaluator.multiply(powers[degree - 1], powers[1], powers[degree]);
+            }
+            auto same_coefficients = [](const Ciphertext &a, const Ciphertext &b) {
+                return a.size() == b.size() && a.parms_id() == b.parms_id() && a.scale() == b.scale() &&
+                       a.correction_factor() == b.correction_factor() &&
+                       equal(
+                           a.data(), a.data() + a.size() * a.poly_modulus_degree() * a.coeff_modulus_size(), b.data());
+            };
+            for (const auto &size :
+                 vector<pair<size_t, size_t>>{ { 2, 2 }, { 3, 2 }, { 2, 3 }, { 3, 3 }, { 4, 5 }, { 8, 9 }, { 9, 8 } })
+            {
+                SCOPED_TRACE(
+                    testing::Message() << "scheme=" << static_cast<int>(scheme) << ", components=" << size.first << 'x'
+                                       << size.second);
+                const auto &a = powers[size.first - 1];
+                const auto &b = powers[size.second - 1];
+                const size_t degree = size.first + size.second - 2;
+                Ciphertext result;
+                evaluator.multiply(a, b, result);
+                ASSERT_EQ(size.first + size.second - 1, result.size());
+                ASSERT_TRUE(result.is_ntt_form());
+                decryptor.decrypt(result, plain);
+                if (scheme == scheme_type::ckks)
+                {
+                    vector<double> values;
+                    encoder->decode(plain, values);
+                    const double expected = ldexp(1.0, -static_cast<int>(degree));
+                    for (double value : values)
+                    {
+                        ASSERT_NEAR(expected, value, expected * 0.05);
+                    }
+                }
+                else
+                {
+                    ASSERT_EQ((uint64_t(1) << degree) % 17, plain[0]);
+                    for (size_t i = 1; i < plain.coeff_count(); i++)
+                    {
+                        ASSERT_EQ(0ULL, plain[i]);
+                    }
+                }
+                Ciphertext left = a;
+                evaluator.multiply_inplace(left, b);
+                ASSERT_TRUE(same_coefficients(result, left));
+                Ciphertext right = b;
+                evaluator.multiply(a, right, right);
+                ASSERT_TRUE(same_coefficients(result, right));
+                if (size.first == size.second)
+                {
+                    Ciphertext self = a;
+                    evaluator.multiply_inplace(self, self);
+                    ASSERT_TRUE(same_coefficients(result, self));
+                }
+            }
         }
     }
 

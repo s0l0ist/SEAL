@@ -3,6 +3,8 @@
 
 #include "seal/util/uintarith.h"
 #include <cstdint>
+#include <random>
+#include <vector>
 #include "gtest/gtest.h"
 
 using namespace seal::util;
@@ -1165,6 +1167,61 @@ namespace sealtest
             ASSERT_EQ(334670460471ULL, result[1]);
         }
 
+        TEST(UIntArith, MultiplyUInt64GenericFullRange)
+        {
+            auto check = [](uint64_t operand1, uint64_t operand2) {
+                SCOPED_TRACE(testing::Message() << "operand1=" << operand1 << " operand2=" << operand2);
+                unsigned long long product[2], selected_product[2], high;
+                multiply_uint64_generic(operand1, operand2, product);
+                multiply_uint64(operand1, operand2, selected_product);
+                ASSERT_EQ(product[0], selected_product[0]);
+                ASSERT_EQ(product[1], selected_product[1]);
+                multiply_uint64_hw64_generic(operand1, operand2, &high);
+                ASSERT_EQ(high, product[1]);
+                if (!operand1)
+                {
+                    ASSERT_EQ(0ULL, product[0]);
+                    ASSERT_EQ(0ULL, product[1]);
+                    return;
+                }
+
+                // Invert the product using the independent bit-wise divider, including both result words.
+                uint64_t numerator[2]{ product[0], product[1] }, quotient[2];
+                divide_uint128_uint64_inplace_generic(numerator, operand1, quotient);
+                ASSERT_EQ(operand2, quotient[0]);
+                ASSERT_EQ(0ULL, quotient[1]);
+                ASSERT_EQ(0ULL, numerator[0]);
+                ASSERT_EQ(0ULL, numerator[1]);
+            };
+            const uint64_t max = ~uint64_t(0);
+            const uint64_t edges[]{ 0,
+                                    1,
+                                    2,
+                                    (uint64_t(1) << 31) - 1,
+                                    uint64_t(1) << 31,
+                                    (uint64_t(1) << 32) - 1,
+                                    uint64_t(1) << 32,
+                                    (uint64_t(1) << 32) + 1,
+                                    (uint64_t(1) << 63) - 1,
+                                    uint64_t(1) << 63,
+                                    max - 1,
+                                    max };
+            for (auto operand1 : edges)
+            {
+                for (auto operand2 : edges)
+                {
+                    check(operand1, operand2);
+                }
+            }
+            mt19937_64 rng(0x543C981B);
+            for (size_t i = 0; i < 2048; i++)
+            {
+                uint64_t operand1 = rng();
+                uint64_t operand2 = rng();
+                check(operand1, operand2);
+            }
+        }
+
         TEST(UIntArith, MultiplyUInt64)
         {
             unsigned long long result[2];
@@ -1524,6 +1581,167 @@ namespace sealtest
             ASSERT_EQ(517709026347ULL, result[3]);
         }
 
+        TEST(UIntArith, MultiplyUIntUInt64TruncationAndPadding)
+        {
+            const uint64_t guard = 0xD21F83A9C4675BE0ULL;
+            auto check = [&](const vector<uint64_t> &operand, uint64_t factor, size_t result_count) {
+                SCOPED_TRACE(
+                    testing::Message() << "input words=" << operand.size() << " result words=" << result_count
+                                       << " factor=" << factor);
+                vector<uint64_t> expected(result_count, 0), shifted(result_count, 0);
+                for (size_t i = 0; i < operand.size() && i < result_count; i++)
+                {
+                    shifted[i] = operand[i];
+                }
+                // Independent reference: add shifted copies, without a multiplication helper.
+                for (uint64_t bits = factor; bits; bits >>= 1)
+                {
+                    if (bits & 1)
+                    {
+                        add_uint(expected.data(), shifted.data(), result_count, expected.data());
+                    }
+                    left_shift_uint(shifted.data(), 1, result_count, shifted.data());
+                }
+
+                vector<uint64_t> actual(result_count + 2, guard);
+                multiply_uint(operand.data(), operand.size(), factor, result_count, actual.data() + 1);
+                ASSERT_EQ(guard, actual.front());
+                ASSERT_EQ(guard, actual.back());
+                for (size_t i = 0; i < result_count; i++)
+                {
+                    ASSERT_EQ(expected[i], actual[i + 1]);
+                }
+            };
+            const size_t input_sizes[]{ 0, 1, 2, 4, 8, 12 };
+            const size_t result_sizes[]{ 1, 2, 3, 4, 8, 10, 16 };
+            const uint64_t max = ~uint64_t(0);
+            const uint64_t factors[]{ 0, 1, 2, (uint64_t(1) << 32) - 1, uint64_t(1) << 32, uint64_t(1) << 63, max };
+            mt19937_64 rng(0x96A07D43);
+            for (auto words : input_sizes)
+            {
+                for (auto result_count : result_sizes)
+                {
+                    for (auto factor : factors)
+                    {
+                        for (int shape = 0; shape < 4; shape++)
+                        {
+                            vector<uint64_t> operand(words);
+                            for (size_t i = 0; i < words; i++)
+                            {
+                                operand[i] = shape == 0 ? 0 : (shape == 1 ? max : rng());
+                            }
+                            if (shape == 3 && words)
+                            {
+                                operand.back() = 0;
+                            }
+                            check(operand, factor, result_count);
+                        }
+                    }
+                }
+            }
+            for (size_t i = 0; i < 1024; i++)
+            {
+                vector<uint64_t> operand(rng() % 13);
+                for (auto &word : operand)
+                {
+                    word = rng();
+                }
+                uint64_t factor = rng();
+                size_t result_count = 1 + rng() % 16;
+                check(operand, factor, result_count);
+            }
+        }
+
+        TEST(UIntArith, DivideUIntSingleWordDivisor)
+        {
+            MemoryPool &pool = *global_variables::global_memory_pool;
+            const uint64_t guard = 0xD21F83A9C4675BE0ULL;
+            auto check = [&](const vector<uint64_t> &value, uint64_t divisor) {
+                const size_t words = value.size();
+                SCOPED_TRACE(testing::Message() << "words=" << words << " divisor=" << divisor);
+                vector<uint64_t> expected_quotient(words, 0);
+                uint64_t expected_remainder = 0;
+                // Independent bit-wise reference, including divisors with their top bit set.
+                for (size_t i = words; i-- > 0;)
+                {
+                    for (int bit = 63; bit >= 0; bit--)
+                    {
+                        bool carry = (expected_remainder >> 63) != 0;
+                        expected_remainder = (expected_remainder << 1) | ((value[i] >> bit) & 1);
+                        if (carry || expected_remainder >= divisor)
+                        {
+                            expected_remainder -= divisor;
+                            expected_quotient[i] |= uint64_t(1) << bit;
+                        }
+                    }
+                }
+
+                vector<uint64_t> numerator(words + 2, guard), quotient(words + 2, guard), denominator(words, 0);
+                denominator[0] = divisor;
+                for (size_t i = 0; i < words; i++)
+                {
+                    numerator[i + 1] = value[i];
+                }
+                divide_uint_inplace(numerator.data() + 1, denominator.data(), words, quotient.data() + 1, pool);
+                ASSERT_EQ(guard, numerator.front());
+                ASSERT_EQ(guard, numerator.back());
+                ASSERT_EQ(guard, quotient.front());
+                ASSERT_EQ(guard, quotient.back());
+                ASSERT_EQ(divisor, denominator[0]);
+                for (size_t i = 0; i < words; i++)
+                {
+                    ASSERT_EQ(expected_quotient[i], quotient[i + 1]);
+                    ASSERT_EQ(i ? uint64_t(0) : expected_remainder, numerator[i + 1]);
+                }
+            };
+            const size_t sizes[]{ 1, 2, 3, 4, 8, 12 };
+            const uint64_t max = ~uint64_t(0);
+            const uint64_t divisors[]{ 1,
+                                       2,
+                                       3,
+                                       10,
+                                       (uint64_t(1) << 32) - 1,
+                                       uint64_t(1) << 32,
+                                       (uint64_t(1) << 32) + 1,
+                                       (uint64_t(1) << 63) - 1,
+                                       uint64_t(1) << 63,
+                                       max };
+            mt19937_64 rng(0x4C790F35);
+            for (auto words : sizes)
+            {
+                for (auto divisor : divisors)
+                {
+                    for (int shape = 0; shape < 5; shape++)
+                    {
+                        vector<uint64_t> value(words);
+                        for (auto &word : value)
+                        {
+                            word = shape == 0 ? 0 : (shape == 1 ? max : rng());
+                        }
+                        if (shape == 2)
+                        {
+                            fill(value.begin(), value.end(), uint64_t(0));
+                            value.back() = uint64_t(1) << 63;
+                        }
+                        if (shape == 3)
+                        {
+                            fill(value.begin() + words / 2, value.end(), uint64_t(0));
+                        }
+                        check(value, divisor);
+                    }
+                }
+            }
+            for (size_t i = 0; i < 1024; i++)
+            {
+                vector<uint64_t> value(1 + rng() % 12);
+                for (auto &word : value)
+                {
+                    word = rng();
+                }
+                check(value, rng() | 1);
+            }
+        }
+
         TEST(UIntArith, DivideUInt)
         {
             MemoryPool &pool = *global_variables::global_memory_pool;
@@ -1669,6 +1887,127 @@ namespace sealtest
             ASSERT_EQ(0ULL, quotient[1]);
         }
 
+        TEST(UIntArith, DivideUInt128UInt64GenericSingleWord)
+        {
+            const uint64_t max = ~uint64_t(0);
+            for (uint64_t value : { uint64_t(0), uint64_t(1), (uint64_t(1) << 32) - 1, uint64_t(1) << 63, max })
+            {
+                for (uint64_t denominator :
+                     { uint64_t(1), uint64_t(2), uint64_t(3), (uint64_t(1) << 32) + 1, uint64_t(1) << 63, max })
+                {
+                    SCOPED_TRACE(testing::Message() << "value=" << value << " denominator=" << denominator);
+                    uint64_t input[2]{ value, 0 };
+                    uint64_t quotient[2]{ max, max };
+                    divide_uint128_uint64_inplace_generic(input, denominator, quotient);
+                    ASSERT_EQ(value / denominator, quotient[0]);
+                    ASSERT_EQ(0ULL, quotient[1]);
+                    ASSERT_EQ(value % denominator, input[0]);
+                    ASSERT_EQ(0ULL, input[1]);
+                }
+            }
+        }
+
+#ifdef SEAL_DEBUG
+        TEST(UIntArith, DivideUInt128UInt64InvalidInputs)
+        {
+            for (auto divide : { divide_uint128_inplace, divide_uint128_uint64_inplace_generic })
+            {
+                uint64_t input[2]{ 1, 0 };
+                uint64_t quotient[2]{ 0, 0 };
+                ASSERT_THROW(divide(nullptr, 1, quotient), invalid_argument);
+                ASSERT_THROW(divide(input, 0, quotient), invalid_argument);
+                ASSERT_THROW(divide(input, 1, nullptr), invalid_argument);
+                ASSERT_THROW(divide(input, 1, input), invalid_argument);
+            }
+        }
+#endif
+
+        TEST(UIntArith, DivideUInt128UInt64GenericTwoWords)
+        {
+            // A nonzero high word must use the full division path, including a two-word quotient.
+            const uint64_t max = ~uint64_t(0);
+            uint64_t input[2]{ max, max };
+            uint64_t quotient[2]{ 0, 0 };
+            divide_uint128_uint64_inplace_generic(input, max, quotient);
+            ASSERT_EQ(1ULL, quotient[0]);
+            ASSERT_EQ(1ULL, quotient[1]);
+            ASSERT_EQ(0ULL, input[0]);
+            ASSERT_EQ(0ULL, input[1]);
+
+            input[0] = max;
+            input[1] = max;
+            divide_uint128_uint64_inplace_generic(input, 2, quotient);
+            ASSERT_EQ(max, quotient[0]);
+            ASSERT_EQ(max >> 1, quotient[1]);
+            ASSERT_EQ(1ULL, input[0]);
+            ASSERT_EQ(0ULL, input[1]);
+
+            // The smallest 65-bit numerator must still use full-width division.
+            input[0] = 0;
+            input[1] = 1;
+            divide_uint128_uint64_inplace_generic(input, max, quotient);
+            ASSERT_EQ(1ULL, quotient[0]);
+            ASSERT_EQ(0ULL, quotient[1]);
+            ASSERT_EQ(1ULL, input[0]);
+            ASSERT_EQ(0ULL, input[1]);
+        }
+
+        TEST(UIntArith, DivideUInt128UInt64FullRange)
+        {
+            const uint64_t max = ~uint64_t(0);
+            auto check = [&](uint64_t lo, uint64_t hi, uint64_t denominator) {
+                for (auto divide : { divide_uint128_inplace, divide_uint128_uint64_inplace_generic })
+                {
+                    SCOPED_TRACE(
+                        testing::Message() << "lo=" << lo << " hi=" << hi << " divisor=" << denominator
+                                           << " generic=" << (divide == divide_uint128_uint64_inplace_generic));
+                    uint64_t remainder[2]{ lo, hi }, quotient[2]{ max, max }, reconstructed[3]{ 0, 0, 0 };
+                    divide(remainder, denominator, quotient);
+                    ASSERT_EQ(0ULL, remainder[1]);
+                    ASSERT_LT(remainder[0], denominator);
+
+                    // Check N = Q * D + R at 192-bit precision, so overflow cannot hide an incorrect quotient.
+                    multiply_uint(quotient, 2, &denominator, 1, 3, reconstructed);
+                    add_uint(reconstructed, 3, remainder[0], reconstructed);
+                    ASSERT_EQ(lo, reconstructed[0]);
+                    ASSERT_EQ(hi, reconstructed[1]);
+                    ASSERT_EQ(0ULL, reconstructed[2]);
+                }
+            };
+            const uint64_t edges[]{ 0,
+                                    1,
+                                    2,
+                                    3,
+                                    10,
+                                    (uint64_t(1) << 32) - 1,
+                                    uint64_t(1) << 32,
+                                    (uint64_t(1) << 32) + 1,
+                                    (uint64_t(1) << 63) - 1,
+                                    uint64_t(1) << 63,
+                                    max };
+            for (auto lo : edges)
+            {
+                for (auto hi : edges)
+                {
+                    for (auto denominator : edges)
+                    {
+                        if (denominator)
+                        {
+                            check(lo, hi, denominator);
+                        }
+                    }
+                }
+            }
+            mt19937_64 rng(0xA902174B);
+            for (size_t i = 0; i < 2048; i++)
+            {
+                uint64_t lo = rng();
+                uint64_t hi = (i % 4) ? rng() : 0;
+                uint64_t denominator = rng() | 1;
+                check(lo, hi, denominator);
+            }
+        }
+
         TEST(UIntArith, DivideUInt192UInt64)
         {
             uint64_t input[3];
@@ -1717,6 +2056,31 @@ namespace sealtest
             ASSERT_EQ(17027763760347278414ULL, quotient[0]);
             ASSERT_EQ(13243816258047883211ULL, quotient[1]);
             ASSERT_EQ(0ULL, quotient[2]);
+        }
+
+        TEST(UIntArith, MultiplyAddUInt64CarryAndWrap)
+        {
+            const uint64_t max_word = ~uint64_t(0), high_bit = uint64_t(1) << 63;
+            auto check = [&](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t low, uint64_t high,
+                             uint64_t single_low, uint64_t single_high, uint64_t pair_low, uint64_t pair_high) {
+                unsigned long long accumulator[2]{ low, high };
+                multiply_add_uint64(a, b, accumulator);
+                ASSERT_EQ(single_low, accumulator[0]);
+                ASSERT_EQ(single_high, accumulator[1]);
+                accumulator[0] = low;
+                accumulator[1] = high;
+                multiply_add_uint64(a, b, c, d, accumulator);
+                ASSERT_EQ(pair_low, accumulator[0]);
+                ASSERT_EQ(pair_high, accumulator[1]);
+            };
+            check(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            check(0, 0, 0, 0, max_word, max_word, max_word, max_word, max_word, max_word);
+            check(max_word, max_word, max_word, max_word, 0, 0, 1, max_word - 1, 2, max_word - 3);
+            // Overflow out of the high word is intentionally discarded, modulo 2^128.
+            check(max_word, max_word, max_word, max_word, max_word, max_word, 0, max_word - 1, 1, max_word - 3);
+            check(1, 1, 1, 1, max_word, max_word, 0, 0, 1, 0);
+            check(high_bit, high_bit, high_bit, high_bit, 0, 0, 0, high_bit >> 1, 0, high_bit);
+            check(max_word, 1, 1, 1, max_word, max_word, max_word - 1, 0, max_word, 0);
         }
 
         TEST(UIntArith, ExponentiateUInt64)

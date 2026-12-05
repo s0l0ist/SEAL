@@ -12,6 +12,28 @@ namespace seal
 {
     namespace util
     {
+#ifdef SEAL_USE_WASM_KERNELS
+        namespace
+        {
+            // Prepare the public constants once for all coefficients of a plaintext.
+            auto scaling_variant_correction(uint64_t q_mod_t, uint64_t threshold, const Modulus &plain_modulus)
+            {
+                const uint64_t t = plain_modulus.value();
+                MultiplyUIntModOperand factor;
+                factor.set(q_mod_t, plain_modulus);
+                return [=](uint64_t coeff) {
+                    // With Q = floor(2^64 * q_mod_t / t), high64(coeff * Q) underestimates
+                    // floor(coeff * q_mod_t / t) by at most one, even for full-word coefficients.
+                    unsigned long long estimate;
+                    multiply_uint64_hw64(coeff, factor.quotient, &estimate);
+                    // The unreduced remainder is below 2t. Adding ceil(t / 2) needs at most two corrections.
+                    uint64_t remainder = coeff * q_mod_t - estimate * t + threshold;
+                    return estimate + (remainder >= t) + (remainder >= 2 * t);
+                };
+            }
+        } // namespace
+#endif
+
         void add_plain_without_scaling_variant(
             const Plaintext &plain, const SEALContext::ContextData &context_data, RNSIter destination)
         {
@@ -87,10 +109,16 @@ namespace seal
                 throw invalid_argument("destination is not valid for encryption parameters");
             }
 #endif
+#ifdef SEAL_USE_WASM_KERNELS
+            const auto correction = scaling_variant_correction(q_mod_t, plain_upper_half_threshold, plain_modulus);
+#endif
             // Coefficients of plain m multiplied by coeff_modulus q, divided by plain_modulus t,
             // and rounded to the nearest integer (rounded up in case of a tie). Equivalent to
             // floor((q * m + floor((t+1) / 2)) / t).
             SEAL_ITERATE(iter(plain.data(), size_t(0)), plain_coeff_count, [&](auto I) {
+#ifdef SEAL_USE_WASM_KERNELS
+                uint64_t fix[2]{ correction(get<0>(I)), 0 };
+#else
                 // Compute numerator = (q mod t) * m[i] + (t+1)/2
                 unsigned long long prod[2]{ 0, 0 };
                 uint64_t numerator[2]{ 0, 0 };
@@ -101,6 +129,7 @@ namespace seal
                 // Compute fix[0] = floor(numerator / t)
                 uint64_t fix[2] = { 0, 0 };
                 divide_uint128_inplace(numerator, plain_modulus.value(), fix);
+#endif
 
                 // Add to ciphertext: floor(q / t) * m + increment
                 size_t coeff_index = get<1>(I);
@@ -133,10 +162,16 @@ namespace seal
                 throw invalid_argument("destination is not valid for encryption parameters");
             }
 #endif
+#ifdef SEAL_USE_WASM_KERNELS
+            const auto correction = scaling_variant_correction(q_mod_t, plain_upper_half_threshold, plain_modulus);
+#endif
             // Coefficients of plain m multiplied by coeff_modulus q, divided by plain_modulus t,
             // and rounded to the nearest integer (rounded up in case of a tie). Equivalent to
             // floor((q * m + floor((t+1) / 2)) / t).
             SEAL_ITERATE(iter(plain.data(), size_t(0)), plain_coeff_count, [&](auto I) {
+#ifdef SEAL_USE_WASM_KERNELS
+                uint64_t fix[2]{ correction(get<0>(I)), 0 };
+#else
                 // Compute numerator = (q mod t) * m[i] + (t+1)/2
                 unsigned long long prod[2]{ 0, 0 };
                 uint64_t numerator[2]{ 0, 0 };
@@ -147,6 +182,7 @@ namespace seal
                 // Compute fix[0] = floor(numerator / t)
                 uint64_t fix[2] = { 0, 0 };
                 divide_uint128_inplace(numerator, plain_modulus.value(), fix);
+#endif
 
                 // Add to ciphertext: floor(q / t) * m + increment
                 size_t coeff_index = get<1>(I);

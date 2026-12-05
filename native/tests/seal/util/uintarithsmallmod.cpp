@@ -262,6 +262,26 @@ namespace sealtest
             }
         }
 
+        TEST(UIntArithSmallMod, BarrettReduceReciprocalWidthBoundary)
+        {
+            mt19937_64 rng(0x312857);
+            for (uint64_t p : { uint64_t(3), (uint64_t(1) << 31) - 1, (uint64_t(1) << 32) - 1, uint64_t(1) << 32,
+                                (uint64_t(1) << 32) + 1, (uint64_t(1) << 33) - 1, (uint64_t(1) << 61) - 1 })
+            {
+                Modulus modulus(p);
+                // p=2^32 has a 33-bit reciprocal; p=2^32+1 has a 32-bit reciprocal.
+                vector<uint64_t> edges{ 0, 1, p - 1, p, p + 1, uint64_t(1) << 63, ~uint64_t(0) };
+                for (size_t i = 0; i < 256 + edges.size() * edges.size(); i++)
+                {
+                    const uint64_t lo = i < edges.size() * edges.size() ? edges[i % edges.size()] : rng();
+                    const uint64_t hi = i < edges.size() * edges.size() ? edges[i / edges.size()] : rng();
+                    const uint64_t input[2]{ lo, hi };
+                    ASSERT_EQ(reference_mod_128(lo, 0, p), barrett_reduce_64(lo, modulus)) << "p=" << p;
+                    ASSERT_EQ(reference_mod_128(lo, hi, p), barrett_reduce_128(input, modulus)) << "p=" << p;
+                }
+            }
+        }
+
         TEST(UIntArithSmallMod, TwoPow64Mod)
         {
             mt19937_64 rng(778);
@@ -270,6 +290,32 @@ namespace sealtest
                 ASSERT_EQ(reference_mod_128(0, 1, p), two_pow_64_mod(Modulus(p))) << "p = " << p;
             }
         }
+
+#ifdef SEAL_USE_WASM_KERNELS
+        TEST(UIntArithSmallMod, MultiplyHighReciprocal)
+        {
+            auto check = [](uint64_t x, uint64_t y) {
+                unsigned long long product[2];
+                multiply_uint64_generic(x, y, product);
+                ASSERT_EQ(product[1], multiply_high_reciprocal(x, y)) << "x=" << x << ", y=" << y;
+            };
+            for (uint64_t x : { uint64_t(0), uint64_t(1), (uint64_t(1) << 32) - 1, uint64_t(1) << 32, uint64_t(1) << 63,
+                                ~uint64_t(0) })
+            {
+                for (uint64_t y : { uint64_t(0), uint64_t(1), uint64_t(1) << 31, (uint64_t(1) << 32) - 1,
+                                    uint64_t(1) << 32, (uint64_t(1) << 32) + 1, ~uint64_t(0) })
+                {
+                    check(x, y);
+                }
+            }
+            mt19937_64 rng(0x7192685);
+            for (size_t i = 0; i < 2048; i++)
+            {
+                check(rng(), static_cast<uint32_t>(rng()));
+                check(rng(), rng());
+            }
+        }
+#endif
 
         TEST(UIntArithSmallMod, SubIfGeUInt64)
         {

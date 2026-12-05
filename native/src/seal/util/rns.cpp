@@ -7,6 +7,9 @@
 #include "seal/util/rns.h"
 #include "seal/util/uintarithmod.h"
 #include "seal/util/uintarithsmallmod.h"
+#ifdef SEAL_USE_WASM_KERNELS
+#include <wasm_simd128.h>
+#endif
 #include <algorithm>
 
 using namespace std;
@@ -441,6 +444,131 @@ namespace seal
                 }
             }
 
+#ifdef SEAL_USE_WASM_KERNELS
+            // Both the normalized input and matrix entry are below their respective (at most
+            // 61-bit) moduli. Each cross product is below 2^61, so their sum and the carry fit.
+            template <bool Upper>
+            inline v128_t rns_widen_product(v128_t a, v128_t b)
+            {
+                return Upper ? wasm_u64x2_extmul_high_u32x4(a, b) : wasm_u64x2_extmul_low_u32x4(a, b);
+            }
+
+            template <bool Upper>
+            inline void rns_multiply_residues(
+                v128_t x0, v128_t x1, v128_t w0, v128_t w1, v128_t &low, v128_t &high)
+            {
+                static_assert(SEAL_MOD_BIT_COUNT_MAX <= 61, "cross products must fit in a word");
+                const auto mask = wasm_i64x2_splat(0xffffffff);
+                const auto p0 = rns_widen_product<Upper>(x0, w0);
+                const auto cross = wasm_i64x2_add(rns_widen_product<Upper>(x0, w1), rns_widen_product<Upper>(x1, w0));
+                const auto mid = wasm_i64x2_add(cross, wasm_u64x2_shr(p0, 32));
+                low = wasm_v128_or(wasm_i64x2_shl(mid, 32), wasm_v128_and(p0, mask));
+                high = wasm_i64x2_add(rns_widen_product<Upper>(x1, w1), wasm_u64x2_shr(mid, 32));
+            }
+
+            // Put different matrix rows in the two lanes. This retains widening 32-bit multiplies,
+            // and reuses each pair of matrix coefficients across the output columns.
+            template <typename Store>
+            __attribute__((noinline)) size_t base_convert_block_row_simd(
+                const uint64_t *rows, size_t stride, size_t count, size_t ib_begin, size_t ib_end, const uint64_t *row,
+                Store store)
+            {
+                constexpr size_t column_count = 2;
+                size_t c = 0;
+                // For up to three rows, accumulate base-2^32 digits across adjacent columns and
+                // propagate the carries once. Each cross term is below 2^62 for 61-bit residues.
+                if (ib_end - ib_begin <= 3)
+                {
+                    const auto mask = wasm_i64x2_splat(0xffffffff);
+                    for (; c + 2 <= count; c += 2)
+                    {
+                        auto bottom = wasm_i64x2_splat(0), mid = bottom, top = bottom;
+                        for (size_t i = ib_begin; i < ib_end; ++i)
+                        {
+                            const auto x = wasm_v128_load(rows + i * stride + c);
+                            const auto x0 = wasm_i32x4_shuffle(x, x, 0, 2, 0, 2),
+                                       x1 = wasm_i32x4_shuffle(x, x, 1, 3, 1, 3);
+                            const auto w0 = wasm_i32x4_splat(row[i]), w1 = wasm_i32x4_splat(row[i] >> 32);
+                            const auto pl = wasm_u64x2_extmul_low_u32x4(x0, w0);
+                            bottom = wasm_i64x2_add(bottom, wasm_v128_and(pl, mask));
+                            const auto cross = wasm_i64x2_add(
+                                wasm_u64x2_extmul_low_u32x4(x0, w1), wasm_u64x2_extmul_low_u32x4(x1, w0));
+                            mid = wasm_i64x2_add(mid, wasm_i64x2_add(cross, wasm_u64x2_shr(pl, 32)));
+                            top = wasm_i64x2_add(top, wasm_u64x2_extmul_low_u32x4(x1, w1));
+                        }
+                        mid = wasm_i64x2_add(mid, wasm_u64x2_shr(bottom, 32));
+                        const auto low = wasm_v128_or(wasm_i64x2_shl(mid, 32), wasm_v128_and(bottom, mask)),
+                                   high = wasm_i64x2_add(top, wasm_u64x2_shr(mid, 32));
+                        unsigned long long a[2]{ static_cast<uint64_t>(wasm_i64x2_extract_lane(low, 0)),
+                                                 static_cast<uint64_t>(wasm_i64x2_extract_lane(high, 0)) };
+                        unsigned long long b[2]{ static_cast<uint64_t>(wasm_i64x2_extract_lane(low, 1)),
+                                                 static_cast<uint64_t>(wasm_i64x2_extract_lane(high, 1)) };
+                        store(c, a);
+                        store(c + 1, b);
+                    }
+                    return c;
+                }
+                for (; c + column_count <= count; c += column_count)
+                {
+                    v128_t low[column_count], high[column_count];
+                    for (size_t k = 0; k < column_count; k++)
+                    {
+                        low[k] = high[k] = wasm_i64x2_splat(0);
+                    }
+                    size_t i = ib_begin;
+                    for (; i + 2 <= ib_end; i += 2)
+                    {
+                        const uint64_t *t = rows + i * stride + c;
+                        const auto w = wasm_v128_load(row + i);
+                        const auto w0 = wasm_i32x4_shuffle(w, w, 0, 2, 0, 2);
+                        const auto w1 = wasm_i32x4_shuffle(w, w, 1, 3, 1, 3);
+                        const auto first = wasm_v128_load(t);
+                        const auto second = wasm_v128_load(t + stride);
+                        // Low and high 32-bit limbs for both columns, with each pair spanning two rows.
+                        const auto x0 = wasm_i32x4_shuffle(first, second, 0, 4, 2, 6);
+                        const auto x1 = wasm_i32x4_shuffle(first, second, 1, 5, 3, 7);
+                        for (size_t k = 0; k < column_count; k++)
+                        {
+                            v128_t pl, ph;
+                            if (k)
+                            {
+                                rns_multiply_residues<true>(x0, x1, w0, w1, pl, ph);
+                            }
+                            else
+                            {
+                                rns_multiply_residues<false>(x0, x1, w0, w1, pl, ph);
+                            }
+                            const auto sum = wasm_i64x2_add(low[k], pl);
+                            // Carry of low + pl without an unsigned vector comparison or a value-based branch.
+                            const auto carry = wasm_u64x2_shr(
+                                wasm_v128_or(
+                                    wasm_v128_and(low[k], pl), wasm_v128_andnot(wasm_v128_or(low[k], pl), sum)),
+                                63);
+                            high[k] = wasm_i64x2_add(high[k], wasm_i64x2_add(ph, carry));
+                            low[k] = sum;
+                        }
+                    }
+                    for (size_t k = 0; k < column_count; k++)
+                    {
+                        unsigned long long limbs[2]{ static_cast<uint64_t>(wasm_i64x2_extract_lane(low[k], 0)),
+                                                     static_cast<uint64_t>(wasm_i64x2_extract_lane(high[k], 0)) };
+                        const unsigned long long upper[2]{ static_cast<uint64_t>(wasm_i64x2_extract_lane(low[k], 1)),
+                                                           static_cast<uint64_t>(wasm_i64x2_extract_lane(high[k], 1)) };
+                        add_uint128(limbs, upper, limbs);
+                        // A final unpaired matrix row, selected only by the public chunk length.
+                        if (i < ib_end)
+                        {
+                            unsigned long long product[2];
+                            multiply_uint64(rows[i * stride + c + k], row[i], product);
+                            add_uint128(limbs, product, limbs);
+                        }
+                        store(c + k, limbs);
+                    }
+                }
+                return c;
+            }
+#endif
+
             // Chunk [ib_begin, ib_end) of base_convert_row, added to dst if Accumulate; sums must be below p * 2^64
             template <bool Montgomery, bool Accumulate>
             void base_convert_block_row(
@@ -471,7 +599,12 @@ namespace seal
                 };
 
                 size_t c = 0;
-#ifdef SEAL_USE___INT128
+#ifdef SEAL_USE_WASM_KERNELS
+                c = base_convert_block_row_simd(
+                    rows, stride, count, ib_begin, ib_end, row, [&](size_t column, const unsigned long long *limbs) {
+                        store(dst + column, reduce(limbs[0], limbs[1]));
+                    });
+#elif defined(SEAL_USE___INT128)
                 // Independent accumulators hide the add-with-carry latency
                 for (; c + 8 <= count; c += 8)
                 {
