@@ -781,20 +781,18 @@ namespace seal
                 throw std::invalid_argument("result128 cannot be null");
             }
 #endif
-            auto operand1_coeff_right = operand1 & 0x00000000FFFFFFFF;
-            auto operand2_coeff_right = operand2 & 0x00000000FFFFFFFF;
-            operand1 >>= 32;
-            operand2 >>= 32;
+            auto operand1_low = operand1 & 0x00000000FFFFFFFF;
+            auto operand2_low = operand2 & 0x00000000FFFFFFFF;
+            auto operand1_high = operand1 >> 32;
+            auto operand2_high = operand2 >> 32;
 
-            auto middle1 = operand1 * operand2_coeff_right;
-            T middle;
-            auto left = operand1 * operand2 +
-                        (static_cast<T>(add_uint64(middle1, operand2 * operand1_coeff_right, &middle)) << 32);
-            auto right = operand1_coeff_right * operand2_coeff_right;
-            auto temp_sum = (right >> 32) + (middle & 0x00000000FFFFFFFF);
-
-            result128[1] = static_cast<unsigned long long>(left + (middle >> 32) + (temp_sum >> 32));
-            result128[0] = static_cast<unsigned long long>((temp_sum << 32) | (right & 0x00000000FFFFFFFF));
+            // Each middle sum fits in 64 bits; its high 32 bits carry into the next word.
+            auto low_product = operand1_low * operand2_low;
+            auto middle1 = operand1_high * operand2_low + (low_product >> 32);
+            auto middle2 = operand1_low * operand2_high + (middle1 & 0x00000000FFFFFFFF);
+            result128[0] = static_cast<unsigned long long>((middle2 << 32) | (low_product & 0x00000000FFFFFFFF));
+            result128[1] =
+                static_cast<unsigned long long>(operand1_high * operand2_high + (middle1 >> 32) + (middle2 >> 32));
         }
 
         template <typename T, typename S, typename = std::enable_if_t<is_uint64_v<T, S>>>
@@ -812,19 +810,9 @@ namespace seal
                 throw std::invalid_argument("hw64 cannot be null");
             }
 #endif
-            auto operand1_coeff_right = operand1 & 0x00000000FFFFFFFF;
-            auto operand2_coeff_right = operand2 & 0x00000000FFFFFFFF;
-            operand1 >>= 32;
-            operand2 >>= 32;
-
-            auto middle1 = operand1 * operand2_coeff_right;
-            T middle;
-            auto left = operand1 * operand2 +
-                        (static_cast<T>(add_uint64(middle1, operand2 * operand1_coeff_right, &middle)) << 32);
-            auto right = operand1_coeff_right * operand2_coeff_right;
-            auto temp_sum = (right >> 32) + (middle & 0x00000000FFFFFFFF);
-
-            *hw64 = static_cast<unsigned long long>(left + (middle >> 32) + (temp_sum >> 32));
+            unsigned long long product[2];
+            multiply_uint64_generic(operand1, operand2, product);
+            *hw64 = product[1];
         }
 
         template <typename T, typename S, typename = std::enable_if_t<is_uint64_v<T, S>>>
@@ -962,7 +950,7 @@ namespace seal
         SEAL_FORCE_INLINE void multiply_add_uint64(
             std::uint64_t operand1, std::uint64_t operand2, unsigned long long *accumulator)
         {
-#ifdef SEAL_USE___INT128
+#if defined(SEAL_USE___INT128) && !defined(SEAL_USE_WASM_KERNELS)
             uint128_t sum = (static_cast<uint128_t>(accumulator[1]) << 64) | accumulator[0];
             sum += static_cast<uint128_t>(operand1) * operand2;
             accumulator[0] = static_cast<unsigned long long>(sum);
@@ -981,7 +969,7 @@ namespace seal
             std::uint64_t operand1, std::uint64_t operand2, std::uint64_t operand3, std::uint64_t operand4,
             unsigned long long *accumulator)
         {
-#ifdef SEAL_USE___INT128
+#if defined(SEAL_USE___INT128) && !defined(SEAL_USE_WASM_KERNELS)
             uint128_t sum = (static_cast<uint128_t>(accumulator[1]) << 64) | accumulator[0];
             sum += static_cast<uint128_t>(operand1) * operand2;
             sum += static_cast<uint128_t>(operand3) * operand4;
@@ -1030,6 +1018,19 @@ namespace seal
             if (numerator == quotient)
             {
                 throw std::invalid_argument("quotient cannot point to same value as numerator");
+            }
+#endif
+#if defined(SEAL_USE_WASM_KERNELS) && defined(SEAL_USE___INT128)
+            // Division is variable-time; this base case branches on the numerator.
+            // Wider inputs use the selected division backend.
+            if (numerator[1] == 0)
+            {
+                const uint64_t value = numerator[0];
+                const uint64_t result = value / denominator;
+                numerator[0] = value - result * denominator;
+                quotient[0] = result;
+                quotient[1] = 0;
+                return;
             }
 #endif
             SEAL_DIVIDE_UINT128_UINT64(numerator, denominator, quotient);

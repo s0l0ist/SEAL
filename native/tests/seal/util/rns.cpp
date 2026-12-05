@@ -677,6 +677,13 @@ namespace sealtest
             run(q, { Modulus(65537), Modulus(uint64_t(1) << 20), Modulus(3), bsk[0] }, false);
             run(q, { Modulus(65537), Modulus(uint64_t(1) << 20), Modulus(3), bsk[0] }, true);
 
+            // Odd matrix-row counts exercise the unpaired row of the SIMD dot products.
+            vector<Modulus> q5(q.begin(), q.begin() + 5), q7(q.begin(), q.begin() + 7);
+            run(q5, bsk, false);
+            run(q5, bsk, true);
+            run(q7, { bsk[0], Modulus(uint64_t(1) << 32) }, false);
+            run(q7, { bsk[0], Modulus(uint64_t(1) << 32) }, true);
+
             // Input moduli with a sum above 2^64
             auto big = get_primes(uint64_t(1) << 15, 61, 20);
             run(big, { bsk[0], q[0], Modulus(uint64_t(1) << 32), Modulus(17) }, false);

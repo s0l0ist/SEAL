@@ -5,6 +5,9 @@
 #include "seal/util/polyarithsmallmod.h"
 #include "seal/util/uintarith.h"
 #include "seal/util/uintarithsmallmod.h"
+#ifdef SEAL_USE_WASM_KERNELS
+#include <wasm_simd128.h>
+#endif
 #include <algorithm>
 #if !defined(SEAL_USE_INTEL_HEXL) && defined(SEAL_USE_INTRIN) && defined(__aarch64__) && defined(__ARM_NEON) && \
     !defined(_MSC_VER)
@@ -285,7 +288,11 @@ namespace seal
                 SEAL_IF_CONSTEXPR(Reduce)
                 {
                     unsigned long long q;
+#ifdef SEAL_USE_WASM_KERNELS
+                    q = multiply_high_reciprocal(x, ratio);
+#else
                     multiply_uint64_hw64(x, ratio, &q);
+#endif
                     x = sub_if_ge_uint64(x - q * p, p);
                 }
                 return x;
@@ -304,6 +311,218 @@ namespace seal
             {
                 return FullReduce ? sub_if_ge_uint64(x, p) : x;
             }
+
+#ifdef SEAL_USE_WASM_KERNELS
+            // For p <= 2^30 each lazy coefficient fits in 32 bits. With B = 2^32,
+            // high64(x * quotient) = (x*q1 + ((x*q0) >> 32)) >> 32, where quotient = B*q1+q0.
+            struct NTTSmallModulusRoot
+            {
+                explicit NTTSmallModulusRoot(const MultiplyUIntModOperand &root)
+                    : q0(wasm_i32x4_splat(static_cast<int32_t>(root.quotient))),
+                      q1(wasm_i32x4_splat(static_cast<int32_t>(root.quotient >> 32))),
+                      w(wasm_i32x4_splat(static_cast<int32_t>(root.operand)))
+                {}
+
+                v128_t multiply(v128_t x, v128_t p) const
+                {
+                    const auto a = wasm_i64x2_add(
+                        wasm_u64x2_extmul_low_u32x4(x, q1), wasm_u64x2_shr(wasm_u64x2_extmul_low_u32x4(x, q0), 32));
+                    const auto b = wasm_i64x2_add(
+                        wasm_u64x2_extmul_high_u32x4(x, q1),
+                        wasm_u64x2_shr(wasm_u64x2_extmul_high_u32x4(x, q0), 32));
+                    return wasm_i32x4_sub(
+                        wasm_i32x4_mul(x, w), wasm_i32x4_mul(wasm_i32x4_shuffle(a, b, 1, 3, 5, 7), p));
+                }
+
+                v128_t q0, q1, w;
+            };
+
+            // Pack four 64-bit coefficients below 2^32 into four SIMD lanes.
+            inline v128_t ntt_load_u32x4(const uint64_t *src)
+            {
+                auto a = wasm_v128_load(src), b = wasm_v128_load(src + 2);
+                return wasm_i32x4_shuffle(a, b, 0, 2, 4, 6);
+            }
+
+            inline void ntt_store_u32x4(uint64_t *dst, v128_t x)
+            {
+                wasm_v128_store(dst, wasm_u64x2_extend_low_u32x4(x));
+                wasm_v128_store(dst + 2, wasm_u64x2_extend_high_u32x4(x));
+            }
+
+            inline v128_t ntt_reduce_u32x4(v128_t x, v128_t m)
+            {
+                return wasm_i32x4_sub(x, wasm_v128_and(wasm_u32x4_ge(x, m), m));
+            }
+
+            // Keep the SIMD loop outside the scalar layer's template instantiations.
+            __attribute__((noinline)) void ntt_fwd_layer_small_modulus(
+                const uint64_t *src, uint64_t *dst, size_t groups, size_t gap, const MultiplyUIntModOperand *roots,
+                uint64_t p)
+            {
+                const auto vp = wasm_i32x4_splat(p), v2p = wasm_i32x4_splat(2 * p);
+                for (size_t i = 0; i < groups; ++i, src += 2 * gap, dst += 2 * gap)
+                {
+                    const NTTSmallModulusRoot root(roots[i]);
+                    for (size_t j = 0; j < gap; j += 4)
+                    {
+                        const auto x = ntt_reduce_u32x4(ntt_load_u32x4(src + j), v2p),
+                                   y = root.multiply(ntt_load_u32x4(src + gap + j), vp);
+                        ntt_store_u32x4(dst + j, wasm_i32x4_add(x, y));
+                        ntt_store_u32x4(dst + gap + j, wasm_i32x4_sub(wasm_i32x4_add(x, v2p), y));
+                    }
+                }
+            }
+
+            __attribute__((noinline)) void ntt_inv_layer_small_modulus(
+                const uint64_t *src, uint64_t *dst, size_t groups, size_t gap, const MultiplyUIntModOperand *roots,
+                uint64_t p)
+            {
+                const auto vp = wasm_i32x4_splat(p), v2p = wasm_i32x4_splat(2 * p);
+                for (size_t i = 0; i < groups; ++i, src += 2 * gap, dst += 2 * gap)
+                {
+                    const NTTSmallModulusRoot root(roots[i]);
+                    for (size_t j = 0; j < gap; j += 4)
+                    {
+                        const auto x = ntt_load_u32x4(src + j), y = ntt_load_u32x4(src + gap + j);
+                        ntt_store_u32x4(dst + j, ntt_reduce_u32x4(wasm_i32x4_add(x, y), v2p));
+                        ntt_store_u32x4(dst + gap + j, root.multiply(wasm_i32x4_sub(wasm_i32x4_add(x, v2p), y), vp));
+                    }
+                }
+            }
+
+            // Wasm uses separate radix-2 passes to keep fewer partial products live.
+            // For y < 4p and q = q1*B + q0, B = 2^32, the middle limb is
+            // y0*q1 + y1*q0 + high32(y0*q0). If q1 + max(y1) <= B, it fits in 64 bits.
+            // The caller selects this path once per group using only the modulus and root.
+            template <bool ShortSum>
+            inline uint64_t ntt_mul_root_radix2(uint64_t y, const MultiplyUIntModOperand &r, uint64_t p)
+            {
+                SEAL_IF_CONSTEXPR(!ShortSum)
+                {
+                    return ntt_mul_root(y, r, p);
+                }
+                const uint64_t y0 = uint32_t(y), y1 = y >> 32, q0 = uint32_t(r.quotient), q1 = r.quotient >> 32;
+                const uint64_t cross = y0 * q1 + y1 * q0 + ((y0 * q0) >> 32);
+                return y * r.operand - (y1 * q1 + (cross >> 32)) * p;
+            }
+
+            template <bool Inverse, bool ReduceInput, bool FullReduce, size_t FixedGap, bool ShortSum>
+            SEAL_FORCE_INLINE void ntt_group_radix2(
+                const uint64_t *src, uint64_t *dst, size_t gap, const MultiplyUIntModOperand &root, uint64_t p,
+                uint64_t ratio)
+            {
+                const size_t g = FixedGap ? FixedGap : gap;
+                const uint64_t two_p = p << 1;
+                auto butterfly = [&](size_t j) {
+                    auto x = ntt_load<ReduceInput>(src, j, p, ratio),
+                         y = ntt_load<ReduceInput>(src, j + g, p, ratio);
+                    SEAL_IF_CONSTEXPR(Inverse)
+                    {
+                        dst[j] = sub_if_ge_uint64(x + y, two_p);
+                        dst[j + g] = ntt_mul_root_radix2<ShortSum>(x + two_p - y, root, p);
+                    }
+                    else
+                    {
+                        x = sub_if_ge_uint64(x, two_p);
+                        y = ntt_mul_root_radix2<ShortSum>(y, root, p);
+                        dst[j] = ntt_fwd_store_value<FullReduce>(x + y, p, two_p);
+                        dst[j + g] = ntt_fwd_store_value<FullReduce>(x + two_p - y, p, two_p);
+                    }
+                };
+                SEAL_IF_CONSTEXPR(FixedGap || ReduceInput)
+                {
+                    for (size_t j = 0; j < g; ++j)
+                    {
+                        butterfly(j);
+                    }
+                }
+                else
+                {
+                    for (size_t j = 0; j < g; j += 4)
+                    {
+                        butterfly(j);
+                        butterfly(j + 1);
+                        butterfly(j + 2);
+                        butterfly(j + 3);
+                    }
+                }
+            }
+
+            template <bool Inverse, bool ReduceInput = false, bool FullReduce = false, size_t FixedGap = 0>
+            void ntt_layer_radix2(
+                const uint64_t *src, uint64_t *dst, size_t groups, size_t gap, const MultiplyUIntModOperand *roots,
+                uint64_t p, uint64_t ratio)
+            {
+                const size_t g = FixedGap ? FixedGap : gap;
+                SEAL_IF_CONSTEXPR(!FixedGap)
+                {
+                    if (g == 1)
+                    {
+                        ntt_layer_radix2<Inverse, ReduceInput, FullReduce, 1>(src, dst, groups, g, roots, p, ratio);
+                        return;
+                    }
+                    if (g == 2)
+                    {
+                        ntt_layer_radix2<Inverse, ReduceInput, FullReduce, 2>(src, dst, groups, g, roots, p, ratio);
+                        return;
+                    }
+                    if (!ReduceInput && !FullReduce && p <= (uint64_t(1) << 30))
+                    {
+                        SEAL_IF_CONSTEXPR(Inverse)
+                        {
+                            ntt_inv_layer_small_modulus(src, dst, groups, g, roots, p);
+                        }
+                        else
+                        {
+                            ntt_fwd_layer_small_modulus(src, dst, groups, g, roots, p);
+                        }
+                        return;
+                    }
+                }
+                const uint64_t max_q1 = (uint64_t(1) << 32) - (((p << 2) - 1) >> 32);
+                for (size_t i = 0; i < groups; ++i, src += 2 * g, dst += 2 * g)
+                {
+                    const auto r = roots[i];
+                    if (!FixedGap && ((r.quotient >> 32) <= max_q1))
+                    {
+                        ntt_group_radix2<Inverse, ReduceInput, FullReduce, FixedGap, true>(src, dst, g, r, p, ratio);
+                    }
+                    else
+                    {
+                        ntt_group_radix2<Inverse, ReduceInput, FullReduce, FixedGap, false>(
+                            src, dst, g, r, p, ratio);
+                    }
+                }
+            }
+
+            // One final radix-2 layer with the supplied inverse scale.
+            template <bool FullReduce>
+            SEAL_FORCE_INLINE void ntt_inv_last_layer_radix2(
+                const uint64_t *src, uint64_t *dst, size_t g, const MultiplyUIntModOperand &scalar,
+                const MultiplyUIntModOperand &scaled_root, uint64_t p)
+            {
+                auto butterfly = [&](size_t j) {
+                    uint64_t x = src[j], y = src[g + j];
+                    ntt_inv_bf_scaled(x, y, scalar, scaled_root, p, p << 1);
+                    dst[j] = ntt_inv_store_value<FullReduce>(x, p);
+                    dst[g + j] = ntt_inv_store_value<FullReduce>(y, p);
+                };
+                size_t j = 0;
+                for (; j + 4 <= g; j += 4)
+                {
+                    butterfly(j);
+                    butterfly(j + 1);
+                    butterfly(j + 2);
+                    butterfly(j + 3);
+                }
+                for (; j < g; j++)
+                {
+                    butterfly(j);
+                }
+            }
+
+#endif // SEAL_USE_WASM_KERNELS
 
             template <bool Reduce, bool FullReduce>
             SEAL_FORCE_INLINE void ntt_fwd_radix4_bf(
@@ -666,6 +885,19 @@ namespace seal
                 const uint64_t p = modulus.value();
                 const uint64_t ratio = modulus.const_ratio()[1];
                 const size_t n = size_t(1) << log_n;
+#ifdef SEAL_USE_WASM_KERNELS
+                if (n == 2)
+                {
+                    ntt_layer_radix2<false, Reduce, FullReduce, 1>(src, dst, 1, 1, roots + 1, p, ratio);
+                    return;
+                }
+                ntt_layer_radix2<false, Reduce>(src, dst, 1, n / 2, roots + 1, p, ratio);
+                for (size_t m = 2; m < n / 2; m *= 2)
+                {
+                    ntt_layer_radix2<false>(dst, dst, m, n / (2 * m), roots + m, p, ratio);
+                }
+                ntt_layer_radix2<false, false, FullReduce, 1>(dst, dst, n / 2, 1, roots + n / 2, p, ratio);
+#else
                 size_t m = 1;
                 int layers = log_n;
                 bool first = true;
@@ -708,6 +940,7 @@ namespace seal
                     }
                     m <<= 2;
                 }
+#endif
             }
 
             // m groups of gap g; group i uses roots[i]
@@ -821,6 +1054,16 @@ namespace seal
                 const uint64_t p = modulus.value();
                 const size_t n = size_t(1) << log_n;
 
+#ifdef SEAL_USE_WASM_KERNELS
+                for (size_t m = n / 2, gap = 1; m > 1; m /= 2, gap *= 2)
+                {
+                    ntt_layer_radix2<true>(src, dst, m, gap, roots + (n - 2 * m + 1), p, 0);
+                    src = dst;
+                }
+                MultiplyUIntModOperand scaled;
+                scaled.set(multiply_uint_mod(roots[n - 1].operand, scalar, modulus), modulus);
+                ntt_inv_last_layer_radix2<FullReduce>(src, dst, n / 2, scalar, scaled, p);
+#else
                 const MultiplyUIntModOperand last_root = roots[n - 1];
                 MultiplyUIntModOperand scaled_root;
                 scaled_root.set(multiply_uint_mod(last_root.operand, scalar, modulus), modulus);
@@ -860,6 +1103,7 @@ namespace seal
 
                 // Here m == 2
                 ntt_inv_last_layers_radix4<FullReduce>(in, dst, g, roots + (n - 3), scalar, scaled_root, p);
+#endif
             }
         } // namespace
 #endif

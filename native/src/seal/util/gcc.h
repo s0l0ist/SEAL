@@ -57,6 +57,8 @@
 #ifdef SEAL_USE___INT128
 __extension__ typedef __int128 int128_t;
 __extension__ typedef unsigned __int128 uint128_t;
+// WebAssembly uses the generic partial-product multipliers selected in defines.h.
+#ifndef SEAL_USE_WASM_KERNELS
 #define SEAL_MULTIPLY_UINT64_HW64(operand1, operand2, hw64)                                 \
     do                                                                                      \
     {                                                                                       \
@@ -71,6 +73,8 @@ __extension__ typedef unsigned __int128 uint128_t;
         result128[0] = static_cast<unsigned long long>(product);         \
         result128[1] = static_cast<unsigned long long>(product >> 64);   \
     } while (false)
+
+#endif
 
 #define SEAL_DIVIDE_UINT128_UINT64(numerator, denominator, result)                                 \
     do                                                                                             \

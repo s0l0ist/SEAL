@@ -38,6 +38,11 @@
 #cmakedefine SEAL_USE___BUILTIN_ADDCLL
 #cmakedefine SEAL_USE___BUILTIN_SUBCLL
 
+// Select the WebAssembly kernels as a group when the compiler target supports SIMD128.
+#if defined(SEAL_USE_INTRIN) && defined(__wasm_simd128__)
+#define SEAL_USE_WASM_KERNELS
+#endif
+
 // Zero memory functions
 #cmakedefine SEAL_USE_SECURE_ZERO_MEMORY
 #cmakedefine SEAL_USE_EXPLICIT_BZERO

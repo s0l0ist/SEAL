@@ -39,6 +39,10 @@ namespace seal
 #elif defined(_MSC_VER) && defined(SEAL_USE__SUBBORROW_U64)
             unsigned long long diff;
             return std::uint64_t(0) - static_cast<std::uint64_t>(_subborrow_u64(0, x, y, &diff));
+#elif defined(SEAL_USE_WASM_KERNELS) && defined(SEAL_USE___BUILTIN_SUBCLL)
+            // Subtracting y from x borrows exactly when x < y. Convert that bit to an all-ones mask.
+            unsigned long long diff;
+            return std::uint64_t(0) - static_cast<std::uint64_t>(SEAL_SUB_BORROW_UINT64(x, y, 0, &diff));
 #else
             // Borrow of x - y from the most significant bits, without a comparison
             return std::uint64_t(0) - (((~x & y) | (~(x ^ y) & (x - y))) >> 63);
@@ -278,6 +282,22 @@ namespace seal
             return sub_add_if_lt_uint64(operand1, operand2, modulus.value());
         }
 
+#ifdef SEAL_USE_WASM_KERNELS
+        // A 32-bit public reciprocal saves two partial products on the portable high-multiply backend.
+        SEAL_FORCE_INLINE unsigned long long multiply_high_reciprocal(std::uint64_t x, std::uint64_t ratio)
+        {
+            if (ratio <= 0xffffffff)
+            {
+                // Both partial products and their sum fit in a word.
+                const std::uint64_t low_product = (x & 0xffffffff) * ratio;
+                return ((x >> 32) * ratio + (low_product >> 32)) >> 32;
+            }
+            unsigned long long high;
+            multiply_uint64_hw64(x, ratio, &high);
+            return high;
+        }
+#endif
+
         /**
         Returns (hi * 2^64 + lo) mod p.
         Correctness: p must be less than 2^62.
@@ -292,7 +312,11 @@ namespace seal
         {
             unsigned long long q_hi, q_lo;
             multiply_uint64_hw64(hi, ratio_lo, &q_hi);
+#ifdef SEAL_USE_WASM_KERNELS
+            q_lo = multiply_high_reciprocal(lo, ratio_hi);
+#else
             multiply_uint64_hw64(lo, ratio_hi, &q_lo);
+#endif
 
             // hi * r64 and lo, each reduced to [0, 2p)
             std::uint64_t r = (hi * r64 - q_hi * p) + (lo - q_lo * p);
@@ -418,7 +442,11 @@ namespace seal
             // floor(2^64 / mod) == floor( floor(2^128 / mod) )
             unsigned long long tmp[2];
             const std::uint64_t *const_ratio = modulus.const_ratio().data();
+#ifdef SEAL_USE_WASM_KERNELS
+            tmp[1] = multiply_high_reciprocal(input, const_ratio[1]);
+#else
             multiply_uint64_hw64(input, const_ratio[1], tmp + 1);
+#endif
 
             // Barrett subtraction
             tmp[0] = input - tmp[1] * modulus.value();

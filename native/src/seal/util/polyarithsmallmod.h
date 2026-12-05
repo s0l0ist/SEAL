@@ -543,6 +543,33 @@ namespace seal
             });
         }
 
+#ifdef SEAL_USE_WASM_KERNELS
+        /**
+        Squares two components in place modulo each coefficient modulus. Inputs may contain arbitrary
+        64-bit coefficients. The caller provides three components with nonzero, matching iterator dimensions.
+        */
+        void square_size2_coeffmod(PolyIter encrypted, std::size_t modulus_count, ConstModulusIter moduli);
+
+        /**
+        Computes the coefficient-wise convolution of two arrays of RNS polynomials. The result has
+        operand1_size + operand2_size - 1 components. Inputs may contain arbitrary 64-bit coefficients.
+        The result may equal either input or be disjoint from both. Partial overlaps are unsupported.
+        Component counts and iterator dimensions must be nonzero. Each modulus is at most 61 bits.
+        */
+        void tensor_product_coeffmod(
+            ConstPolyIter operand1, std::size_t operand1_size, ConstPolyIter operand2, std::size_t operand2_size,
+            std::size_t coeff_modulus_size, ConstModulusIter modulus, PolyIter result, MemoryPool &pool);
+
+        /**
+        Compute (a0*b0, a0*b1+a1*b0, a1*b1) coefficient-wise modulo modulus. Inputs may contain
+        arbitrary 64-bit coefficients. Output arrays must be mutually disjoint; input arrays may equal
+        output arrays or be disjoint from them. Partial overlaps are unsupported.
+        */
+        void tensor_product_size2_coeffmod(
+            ConstCoeffIter a0, ConstCoeffIter a1, ConstCoeffIter b0, ConstCoeffIter b1, std::size_t coeff_count,
+            const Modulus &modulus, CoeffIter r0, CoeffIter r1, CoeffIter r2);
+#endif
+
         /**
         Computes result[i] = (operand1[i] * operand2[i] + addend[i]) mod modulus for reduced operand2 and addend and any
         64-bit operand1 (less than 4 * modulus with Intel HEXL). result may alias operand1 or operand2, but not addend.

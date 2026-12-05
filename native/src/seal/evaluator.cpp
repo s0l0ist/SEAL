@@ -684,6 +684,16 @@ namespace seal
 
         if (dest_size == 3)
         {
+#ifdef SEAL_USE_WASM_KERNELS
+            SEAL_ITERATE(
+                iter(encrypted1_iter[0], encrypted1_iter[1], encrypted1_iter[2], encrypted2_iter[0], encrypted2_iter[1],
+                     coeff_modulus),
+                coeff_modulus_size, [&](auto I) {
+                    tensor_product_size2_coeffmod(
+                        get<0>(I), get<1>(I), get<3>(I), get<4>(I), coeff_count, get<5>(I), get<0>(I), get<1>(I),
+                        get<2>(I));
+                });
+#else
             // We want to keep six polynomials in the L1 cache: x[0], x[1], x[2], y[0], y[1], temp.
             // For a 32KiB cache, which can store 32768 / 8 = 4096 coefficients, = 682.67 coefficients per polynomial,
             // we should keep the tile size at 682 or below. The tile size must divide coeff_count, i.e. be a power of
@@ -741,9 +751,15 @@ namespace seal
                     encrypted2_1_iter++;
                 });
             });
+#endif
         }
         else
         {
+#ifdef SEAL_USE_WASM_KERNELS
+            tensor_product_coeffmod(
+                encrypted1_iter, encrypted1_size, encrypted2_iter, encrypted2_size, coeff_modulus_size, coeff_modulus,
+                encrypted1_iter, pool);
+#else
             // Allocate temporary space for the result
             SEAL_ALLOCATE_ZERO_GET_POLY_ITER(temp, dest_size, coeff_count, coeff_modulus_size, pool);
 
@@ -778,6 +794,7 @@ namespace seal
 
             // Set the final result
             set_poly_array(temp, dest_size, coeff_count, coeff_modulus_size, encrypted1.data());
+#endif
         }
 
         // Set the scale
@@ -820,6 +837,16 @@ namespace seal
 
         if (dest_size == 3)
         {
+#ifdef SEAL_USE_WASM_KERNELS
+            SEAL_ITERATE(
+                iter(encrypted1_iter[0], encrypted1_iter[1], encrypted1_iter[2], encrypted2_iter[0], encrypted2_iter[1],
+                     coeff_modulus),
+                coeff_modulus_size, [&](auto I) {
+                    tensor_product_size2_coeffmod(
+                        get<0>(I), get<1>(I), get<3>(I), get<4>(I), coeff_count, get<5>(I), get<0>(I), get<1>(I),
+                        get<2>(I));
+                });
+#else
             // We want to keep six polynomials in the L1 cache: x[0], x[1], x[2], y[0], y[1], temp.
             // For a 32KiB cache, which can store 32768 / 8 = 4096 coefficients, = 682.67 coefficients per polynomial,
             // we should keep the tile size at 682 or below. The tile size must divide coeff_count, i.e. be a power of
@@ -877,9 +904,15 @@ namespace seal
                     encrypted2_1_iter++;
                 });
             });
+#endif
         }
         else
         {
+#ifdef SEAL_USE_WASM_KERNELS
+            tensor_product_coeffmod(
+                encrypted1_iter, encrypted1_size, encrypted2_iter, encrypted2_size, coeff_modulus_size, coeff_modulus,
+                encrypted1_iter, pool);
+#else
             // Allocate temporary space for the result
             SEAL_ALLOCATE_ZERO_GET_POLY_ITER(temp, dest_size, coeff_count, coeff_modulus_size, pool);
 
@@ -914,6 +947,7 @@ namespace seal
 
             // Set the final result
             set_poly_array(temp, dest_size, coeff_count, coeff_modulus_size, encrypted1.data());
+#endif
         }
 
         // Set the correction factor
@@ -1015,6 +1049,9 @@ namespace seal
         // Set up iterators for input ciphertext
         auto encrypted_iter = iter(encrypted);
 
+#ifdef SEAL_USE_WASM_KERNELS
+        square_size2_coeffmod(encrypted_iter, coeff_modulus_size, coeff_modulus);
+#else
         // Compute c1^2
         dyadic_product_coeffmod(
             encrypted_iter[1], encrypted_iter[1], coeff_modulus_size, coeff_modulus, encrypted_iter[2]);
@@ -1027,6 +1064,7 @@ namespace seal
         // Compute c0^2
         dyadic_product_coeffmod(
             encrypted_iter[0], encrypted_iter[0], coeff_modulus_size, coeff_modulus, encrypted_iter[0]);
+#endif
 
         // Set the scale
         encrypted.scale() *= encrypted.scale();
@@ -1076,6 +1114,9 @@ namespace seal
         // Set up iterators for input ciphertext
         auto encrypted_iter = iter(encrypted);
 
+#ifdef SEAL_USE_WASM_KERNELS
+        square_size2_coeffmod(encrypted_iter, coeff_modulus_size, coeff_modulus);
+#else
         // Allocate temporary space for the result
         SEAL_ALLOCATE_ZERO_GET_POLY_ITER(temp, dest_size, coeff_count, coeff_modulus_size, pool);
 
@@ -1091,6 +1132,7 @@ namespace seal
         // Compute c0^2
         dyadic_product_coeffmod(
             encrypted_iter[0], encrypted_iter[0], coeff_modulus_size, coeff_modulus, encrypted_iter[0]);
+#endif
 
         // Set the correction factor
         encrypted.correction_factor() =

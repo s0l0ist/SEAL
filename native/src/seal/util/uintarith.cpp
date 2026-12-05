@@ -136,12 +136,19 @@ namespace seal
                 return;
             }
 
+#ifndef SEAL_USE_WASM_KERNELS
             // Clear out result.
             set_zero_uint(result_uint64_count, result);
+#endif
 
             // Multiply operand1 and operand2.
             unsigned long long carry = 0;
+#ifdef SEAL_USE_WASM_KERNELS
+            // A truncated last word needs only the low product.
+            size_t operand1_index_max = min(operand1_uint64_count, result_uint64_count - 1);
+#else
             size_t operand1_index_max = min(operand1_uint64_count, result_uint64_count);
+#endif
             for (size_t operand1_index = 0; operand1_index < operand1_index_max; operand1_index++)
             {
                 unsigned long long temp_result[2];
@@ -151,11 +158,23 @@ namespace seal
                 *result++ = temp;
             }
 
+#ifdef SEAL_USE_WASM_KERNELS
+            if (operand1_index_max < operand1_uint64_count)
+            {
+                *result = *operand1 * operand2 + carry;
+                return;
+            }
+
+            *result = carry;
+            // Clear only padding beyond the final carry.
+            set_zero_uint(result_uint64_count - operand1_index_max - 1, result + 1);
+#else
             // Write carry if there is room in result
             if (operand1_index_max < result_uint64_count)
             {
                 *result = carry;
             }
+#endif
         }
 
         void divide_uint_inplace(
@@ -211,6 +230,26 @@ namespace seal
                 *numerator -= *quotient * *denominator;
                 return;
             }
+
+#ifdef SEAL_USE_WASM_KERNELS
+            // Divide one word at a time; the carried remainder is always less than the divisor.
+            if (denominator_bits <= bits_per_uint64)
+            {
+                const uint64_t divisor = denominator[0];
+                uint64_t remainder = 0;
+                for (size_t i = uint64_count; i-- > 0;)
+                {
+                    uint64_t wide_numerator[2]{ numerator[i], remainder };
+                    uint64_t word_quotient[2];
+                    divide_uint128_inplace(wide_numerator, divisor, word_quotient);
+                    quotient[i] = word_quotient[0];
+                    remainder = wide_numerator[0];
+                }
+                numerator[0] = remainder;
+                set_zero_uint(uint64_count - 1, numerator + 1);
+                return;
+            }
+#endif
 
             auto alloc_anchor(allocate_uint(uint64_count << 1, pool));
 
@@ -327,6 +366,14 @@ namespace seal
             // If numerator has fewer bits than denominator, then done.
             if (numerator_bits < denominator_bits)
             {
+                return;
+            }
+
+            // Fast case: the numerator fits in one word.
+            if (numerator_bits <= bits_per_uint64)
+            {
+                quotient[0] = numerator[0] / denominator;
+                numerator[0] -= quotient[0] * denominator;
                 return;
             }
 

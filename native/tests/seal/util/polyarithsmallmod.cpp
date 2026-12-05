@@ -6,6 +6,7 @@
 #include "seal/util/polycore.h"
 #include "seal/util/uintarithsmallmod.h"
 #include "seal/util/uintcore.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <random>
@@ -1179,5 +1180,349 @@ namespace sealtest
                 invalid_argument);
 #endif
         }
+
+#ifdef SEAL_USE_WASM_KERNELS
+#ifdef SEAL_DEBUG
+        TEST(PolyArithSmallMod, SquareSize2RejectsInvalidInputs)
+        {
+            constexpr size_t n = 4;
+            const array<Modulus, 2> moduli{ Modulus(17), Modulus(257) };
+            array<uint64_t, 3 * n * 2> coefficients;
+            coefficients.fill(3);
+            const auto original = coefficients;
+            PolyIter encrypted(coefficients.data(), n, moduli.size());
+
+            ASSERT_THROW(square_size2_coeffmod(PolyIter(), 2, moduli.data()), invalid_argument);
+            ASSERT_THROW(square_size2_coeffmod(encrypted, 2, ConstModulusIter()), invalid_argument);
+            ASSERT_THROW(square_size2_coeffmod(encrypted, 0, moduli.data()), invalid_argument);
+            ASSERT_THROW(
+                square_size2_coeffmod(PolyIter(coefficients.data(), 0, 2), 2, moduli.data()), invalid_argument);
+            ASSERT_THROW(square_size2_coeffmod(encrypted, 1, moduli.data()), invalid_argument);
+
+            // Validate every modulus before squaring any component.
+            const array<Modulus, 2> invalid_moduli{ moduli[0], Modulus() };
+            ASSERT_THROW(square_size2_coeffmod(encrypted, 2, invalid_moduli.data()), invalid_argument);
+            ASSERT_EQ(original, coefficients);
+
+            square_size2_coeffmod(encrypted, 2, moduli.data());
+            for (size_t i = 0; i < 2 * n; ++i)
+            {
+                ASSERT_EQ(9ULL, coefficients[i]);
+                ASSERT_EQ(18ULL % moduli[i / n].value(), coefficients[2 * n + i]);
+                ASSERT_EQ(9ULL, coefficients[4 * n + i]);
+            }
+        }
+
+        TEST(PolyArithSmallMod, TensorProductRejectsInvalidInputs)
+        {
+            constexpr size_t n = 4;
+            const array<Modulus, 2> moduli{ Modulus(17), Modulus(257) };
+            array<uint64_t, 2 * n * 2> left{}, right{};
+            array<uint64_t, 3 * n * 2> output;
+            output.fill(7);
+            const auto original = output;
+            ConstPolyIter operand1(left.data(), n, 2), operand2(right.data(), n, 2);
+            PolyIter result(output.data(), n, 2);
+            auto pool = MemoryManager::GetPool();
+            auto product = [&](ConstPolyIter a, size_t size1, ConstPolyIter b, size_t size2,
+                               size_t modulus_count, ConstModulusIter modulus, PolyIter destination) {
+                tensor_product_coeffmod(a, size1, b, size2, modulus_count, modulus, destination, pool);
+            };
+
+            ASSERT_THROW(product(ConstPolyIter(), 2, operand2, 2, 2, moduli.data(), result), invalid_argument);
+            ASSERT_THROW(product(operand1, 2, ConstPolyIter(), 2, 2, moduli.data(), result), invalid_argument);
+            ASSERT_THROW(product(operand1, 2, operand2, 2, 2, ConstModulusIter(), result), invalid_argument);
+            ASSERT_THROW(product(operand1, 2, operand2, 2, 2, moduli.data(), PolyIter()), invalid_argument);
+            ASSERT_THROW(product(operand1, 0, operand2, 2, 2, moduli.data(), result), invalid_argument);
+            ASSERT_THROW(product(operand1, 2, operand2, 0, 2, moduli.data(), result), invalid_argument);
+            ASSERT_THROW(product(operand1, 2, operand2, 2, 0, moduli.data(), result), invalid_argument);
+            ASSERT_THROW(
+                product(operand1, 2, operand2, 2, 2, moduli.data(), PolyIter(output.data(), 0, 2)), invalid_argument);
+            ASSERT_THROW(
+                product(ConstPolyIter(left.data(), n / 2, 2), 2, operand2, 2, 2, moduli.data(), result),
+                invalid_argument);
+            ASSERT_THROW(
+                product(operand1, 2, ConstPolyIter(right.data(), n, 1), 2, 2, moduli.data(), result),
+                invalid_argument);
+            ASSERT_THROW(product(operand1, 2, operand2, 2, 1, moduli.data(), result), invalid_argument);
+
+            const array<Modulus, 2> invalid_moduli{ moduli[0], Modulus() };
+            ASSERT_THROW(product(operand1, 2, operand2, 2, 2, invalid_moduli.data(), result), invalid_argument);
+            ASSERT_EQ(original, output);
+        }
+
+        TEST(PolyArithSmallMod, TensorProductSize2RejectsInvalidInputs)
+        {
+            constexpr size_t n = 4;
+            const Modulus modulus(17);
+            array<uint64_t, n> a0{}, a1{}, b0{}, b1{}, r0{}, r1{}, r2{};
+            const array<const uint64_t *, 4> inputs{ a0.data(), a1.data(), b0.data(), b1.data() };
+            const array<uint64_t *, 3> outputs{ r0.data(), r1.data(), r2.data() };
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto invalid = inputs;
+                invalid[i] = nullptr;
+                ASSERT_THROW(
+                    tensor_product_size2_coeffmod(
+                        invalid[0], invalid[1], invalid[2], invalid[3], n, modulus, r0.data(), r1.data(), r2.data()),
+                    invalid_argument);
+            }
+            for (size_t i = 0; i < outputs.size(); ++i)
+            {
+                auto invalid = outputs;
+                invalid[i] = nullptr;
+                ASSERT_THROW(
+                    tensor_product_size2_coeffmod(
+                        a0.data(), a1.data(), b0.data(), b1.data(), n, modulus, invalid[0], invalid[1], invalid[2]),
+                    invalid_argument);
+            }
+            ASSERT_THROW(
+                tensor_product_size2_coeffmod(
+                    a0.data(), a1.data(), b0.data(), b1.data(), 0, modulus, r0.data(), r1.data(), r2.data()),
+                invalid_argument);
+            ASSERT_THROW(
+                tensor_product_size2_coeffmod(
+                    a0.data(), a1.data(), b0.data(), b1.data(), n, Modulus(), r0.data(), r1.data(), r2.data()),
+                invalid_argument);
+        }
+#endif
+
+        TEST(PolyArithSmallMod, TensorProductComponentsAndAliasing)
+        {
+            mt19937_64 rng(31344);
+            auto pool = MemoryManager::GetPool();
+            const vector<vector<Modulus>> modulus_sets{ { Modulus(2), Modulus(3), Modulus(4) },
+                                                        { Modulus(65537), Modulus(uint64_t(1) << 32) },
+                                                        { Modulus(0xffffffffffc0001ULL), Modulus(0x1fffffffffe00001ULL),
+                                                          Modulus((uint64_t(1) << 61) - 1) } };
+            const vector<pair<size_t, size_t>> sizes{ { 1, 1 }, { 1, 3 }, { 2, 2 }, { 3, 2 },  { 2, 3 }, { 3, 3 },
+                                                      { 4, 5 }, { 8, 8 }, { 8, 9 }, { 15, 2 }, { 2, 15 } };
+            for (const auto &moduli : modulus_sets)
+            {
+                const size_t modulus_count = moduli.size();
+                for (size_t n : { size_t(1), size_t(7), size_t(257) })
+                {
+                    const size_t stride = n * modulus_count;
+                    for (const auto &size : sizes)
+                    {
+                        const size_t size1 = size.first, size2 = size.second, result_size = size1 + size2 - 1;
+                        vector<uint64_t> a(size1 * stride), b(size2 * stride);
+                        for (size_t j = 0; j < modulus_count; j++)
+                        {
+                            const uint64_t bound = lazy_operand_bound(moduli[j]);
+                            for (size_t k = 0; k < size1; k++)
+                            {
+                                auto values = kernel_test_operand(n, bound, rng);
+                                copy(values.begin(), values.end(), a.data() + k * stride + j * n);
+                            }
+                            for (size_t k = 0; k < size2; k++)
+                            {
+                                auto values = kernel_test_operand(n, bound, rng);
+                                copy(values.begin(), values.end(), b.data() + k * stride + j * n);
+                            }
+                        }
+                        auto reference = [&](const vector<uint64_t> &rhs) {
+                            vector<uint64_t> expected(result_size * stride, 0);
+                            for (size_t x = 0; x < size1; x++)
+                            {
+                                for (size_t y = 0; y < size2; y++)
+                                {
+                                    for (size_t j = 0; j < modulus_count; j++)
+                                    {
+                                        for (size_t i = 0; i < n; i++)
+                                        {
+                                            const size_t offset = j * n + i;
+                                            auto &sum = expected[(x + y) * stride + offset];
+                                            sum = (sum +
+                                                   reference_multiply_mod(
+                                                       a[x * stride + offset], rhs[y * stride + offset], moduli[j])) %
+                                                  moduli[j].value();
+                                        }
+                                    }
+                                }
+                            }
+                            return expected;
+                        };
+                        for (int alias = 0; alias < 4; alias++)
+                        {
+                            if (alias == 3 && size1 != size2)
+                            {
+                                continue;
+                            }
+                            SCOPED_TRACE(
+                                testing::Message()
+                                << "n=" << n << ", components=" << size1 << 'x' << size2 << ", alias=" << alias);
+                            const uint64_t guard = 0xdeadbeefcafebabeULL;
+                            vector<uint64_t> left(result_size * stride + 2, guard), right(left), output(left);
+                            copy(a.begin(), a.end(), left.begin() + 1);
+                            copy(b.begin(), b.end(), right.begin() + 1);
+                            const uint64_t *rhs = alias == 3 ? left.data() + 1 : right.data() + 1;
+                            uint64_t *result = alias == 1 || alias == 3 ? left.data() + 1
+                                               : alias == 2             ? right.data() + 1
+                                                                        : output.data() + 1;
+                            tensor_product_coeffmod(
+                                ConstPolyIter(left.data() + 1, n, modulus_count), size1,
+                                ConstPolyIter(rhs, n, modulus_count), size2, modulus_count, moduli.data(),
+                                PolyIter(result, n, modulus_count), pool);
+                            ASSERT_EQ(
+                                reference(alias == 3 ? a : b), vector<uint64_t>(result, result + result_size * stride));
+                            for (const auto *buffer : { &left, &right, &output })
+                            {
+                                ASSERT_EQ(guard, buffer->front());
+                                ASSERT_EQ(guard, buffer->back());
+                            }
+                            if (alias == 0 || alias == 2)
+                            {
+                                ASSERT_EQ(a, vector<uint64_t>(left.data() + 1, left.data() + 1 + a.size()));
+                            }
+                            if (alias != 2)
+                            {
+                                ASSERT_EQ(b, vector<uint64_t>(right.data() + 1, right.data() + 1 + b.size()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        TEST(PolyArithSmallMod, SquareSize2MatchesReference)
+        {
+            constexpr size_t n = 257;
+            mt19937_64 rng(92311);
+            const auto moduli = kernel_test_moduli();
+            const size_t stride = n * moduli.size();
+            vector<uint64_t> coefficients(3 * stride);
+            for (size_t k = 0; k < 2; ++k)
+            {
+                for (size_t j = 0; j < moduli.size(); ++j)
+                {
+                    auto values = kernel_test_operand(n, lazy_operand_bound(moduli[j]), rng);
+                    copy(values.begin(), values.end(), coefficients.data() + k * stride + j * n);
+                }
+            }
+            const auto input = coefficients;
+            square_size2_coeffmod(PolyIter(coefficients.data(), n, moduli.size()), moduli.size(), moduli.data());
+            for (size_t j = 0; j < moduli.size(); ++j)
+            {
+                for (size_t i = 0; i < n; ++i)
+                {
+                    const size_t k = j * n + i;
+                    const uint64_t x = input[k], y = input[stride + k];
+                    ASSERT_EQ(reference_multiply_mod(x, x, moduli[j]), coefficients[k]);
+                    ASSERT_EQ(2 * reference_multiply_mod(x, y, moduli[j]) % moduli[j].value(), coefficients[stride + k]);
+                    ASSERT_EQ(reference_multiply_mod(y, y, moduli[j]), coefficients[2 * stride + k]);
+                }
+            }
+        }
+
+        TEST(PolyArithSmallMod, TensorProductSize2FullWordsAndAliasing)
+        {
+            mt19937_64 rng(31342);
+            for (const Modulus &modulus : kernel_test_moduli())
+            {
+                const uint64_t p = modulus.value();
+                for (size_t n : { size_t(1), size_t(2), size_t(7), size_t(64), size_t(255), size_t(256), size_t(257),
+                                  size_t(1001) })
+                {
+                    auto a0 = kernel_test_operand(n, 0, rng), a1 = kernel_test_operand(n, 0, rng);
+                    auto b0 = kernel_test_operand(n, 0, rng), b1 = kernel_test_operand(n, 0, rng);
+                    vector<uint64_t> e0(n), e1(n), e2(n), r0(n), r1(n), r2(n);
+                    auto reference = [&]() {
+                        for (size_t i = 0; i < n; i++)
+                        {
+                            e0[i] = reference_multiply_mod(a0[i], b0[i], modulus);
+                            e2[i] = reference_multiply_mod(a1[i], b1[i], modulus);
+                            e1[i] = (reference_multiply_mod(a0[i], b1[i], modulus) +
+                                     reference_multiply_mod(a1[i], b0[i], modulus)) %
+                                    p;
+                        }
+                    };
+                    reference();
+                    tensor_product_size2_coeffmod(
+                        a0.data(), a1.data(), b0.data(), b1.data(), n, modulus, r0.data(), r1.data(), r2.data());
+                    ASSERT_EQ(e0, r0);
+                    ASSERT_EQ(e1, r1);
+                    ASSERT_EQ(e2, r2);
+                    for (bool alias_rhs : { false, true })
+                    {
+                        r0 = alias_rhs ? b0 : a0;
+                        r1 = alias_rhs ? b1 : a1;
+                        tensor_product_size2_coeffmod(
+                            alias_rhs ? a0.data() : r0.data(), alias_rhs ? a1.data() : r1.data(),
+                            alias_rhs ? r0.data() : b0.data(), alias_rhs ? r1.data() : b1.data(), n, modulus, r0.data(),
+                            r1.data(), r2.data());
+                        ASSERT_EQ(e0, r0);
+                        ASSERT_EQ(e1, r1);
+                        ASSERT_EQ(e2, r2);
+                    }
+                    b0 = a0;
+                    b1 = a1;
+                    reference();
+                    tensor_product_size2_coeffmod(
+                        a0.data(), a1.data(), a0.data(), a1.data(), n, modulus, a0.data(), a1.data(), r2.data());
+                    ASSERT_EQ(e0, a0);
+                    ASSERT_EQ(e1, a1);
+                    ASSERT_EQ(e2, r2);
+                }
+            }
+        }
+
+        TEST(PolyArithSmallMod, TensorProductSize2OutputPermutations)
+        {
+            mt19937_64 rng(31343);
+            // Exercise every assignment of three disjoint outputs to four input buffers
+            // and three separate buffers.
+            constexpr size_t n = 257;
+            for (const Modulus &modulus : { Modulus(65537), Modulus((uint64_t(1) << 61) - 1) })
+            {
+                const auto a0 = kernel_test_operand(n, 0, rng), a1 = kernel_test_operand(n, 0, rng);
+                const auto b0 = kernel_test_operand(n, 0, rng), b1 = kernel_test_operand(n, 0, rng);
+                vector<uint64_t> e0(n), e1(n), e2(n);
+                for (size_t i = 0; i < n; i++)
+                {
+                    e0[i] = reference_multiply_mod(a0[i], b0[i], modulus);
+                    e1[i] = (reference_multiply_mod(a0[i], b1[i], modulus) +
+                             reference_multiply_mod(a1[i], b0[i], modulus)) % modulus.value();
+                    e2[i] = reference_multiply_mod(a1[i], b1[i], modulus);
+                }
+                for (size_t i = 0; i < 7; i++)
+                {
+                    for (size_t j = 0; j < 7; j++)
+                    {
+                        for (size_t k = 0; k < 7; k++)
+                        {
+                            if (i == j || i == k || j == k)
+                            {
+                                continue;
+                            }
+                            SCOPED_TRACE(testing::Message() << "p=" << modulus.value() << ", outputs=" << i << j << k);
+                            const uint64_t guard = 0xdeadbeefcafebabeULL;
+                            array<vector<uint64_t>, 7> buffers;
+                            for (auto &buffer : buffers)
+                            {
+                                buffer.assign(n + 2, guard);
+                            }
+                            copy(a0.begin(), a0.end(), buffers[0].begin() + 1);
+                            copy(a1.begin(), a1.end(), buffers[1].begin() + 1);
+                            copy(b0.begin(), b0.end(), buffers[2].begin() + 1);
+                            copy(b1.begin(), b1.end(), buffers[3].begin() + 1);
+                            tensor_product_size2_coeffmod(
+                                buffers[0].data() + 1, buffers[1].data() + 1, buffers[2].data() + 1,
+                                buffers[3].data() + 1, n, modulus, buffers[i].data() + 1, buffers[j].data() + 1,
+                                buffers[k].data() + 1);
+                            ASSERT_EQ(e0, vector<uint64_t>(buffers[i].begin() + 1, buffers[i].end() - 1));
+                            ASSERT_EQ(e1, vector<uint64_t>(buffers[j].begin() + 1, buffers[j].end() - 1));
+                            ASSERT_EQ(e2, vector<uint64_t>(buffers[k].begin() + 1, buffers[k].end() - 1));
+                            for (const auto &buffer : buffers)
+                            {
+                                ASSERT_EQ(guard, buffer.front());
+                                ASSERT_EQ(guard, buffer.back());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
     } // namespace util
 } // namespace sealtest
